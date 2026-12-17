@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+# Jupyter / Colab
+.ipynb_checkpoints/
+
+# Large data, preprocessed artifacts, checkpoints, logs (keep on Google Drive / local disk only)
+data/
+artifacts/
+checkpoints/
+ckpt/
+runs/
+logs/
+outputs/
+*.parquet
+*.npy
+*.npz
+*.pth
+*.pt
+*.bin
+*.safetensors
+*.csv
+*.zip
+*.tar.gz
+*.pkl
+
+# Keep tiny example or report csv/json under reports/ if explicitly added
+!reports/**/*.csv
+!reports/**/*.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
