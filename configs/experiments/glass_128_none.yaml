@@ -1,0 +1,2 @@
+tokenizer: {codebook_sizes: [128, 128, 128]}
+features: {use_sn: false}
