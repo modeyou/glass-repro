@@ -1,0 +1,57 @@
+dataset:
+  name: "kuairec"
+  raw_dir: "./data/raw/kuairec"
+  artifact_dir: "./artifacts/kuairec"
+
+data:
+  watch_ratio_threshold: 1.0
+  short_seq_len: 50
+  min_long_seq_len: 1
+  min_user_seq_len: 65
+  num_train_samples_per_user: 8
+  train_stride: 1
+  dedup_consecutive: false
+
+tokenizer:
+  embedding_model: "BAAI/bge-small-zh-v1.5"
+  codebook_sizes: [64, 128, 128]
+  e_dim: 32
+  mlp_layers: [512, 256, 128, 64]
+  beta: 0.25
+  kmeans_init: true
+  kmeans_iters: 100
+  sk_epsilons: [0.0, 0.0, 0.003]
+  sk_iters: 50
+
+features:
+  sidtier_bins: [-1.0, -0.1, 0.0, 0.1, 1.0]
+  max_retrieval_len: 30
+  use_sn: false
+  sn_top_k: 3
+  sn_threshold: 10
+
+model:
+  d_model: 96
+  num_heads: 8
+  d_kv: 32
+  d_ff: 1024
+  num_encoder_layers: 4
+  num_decoder_layers: 4
+  dropout: 0.1
+  use_sidtier: true
+  use_shs: true
+  sidtier_pos: "tail"
+  gate_input: "paper"
+
+train:
+  seed: 2025
+  batch_size: 256
+  eval_batch_size: 128
+  lr: 1.0e-4
+  weight_decay: 0.01
+  epochs: 200
+  eval_every: 2
+  early_stop_patience: 50
+  amp: true
+  beam_size: 20
+  constraint_mode: "trie"

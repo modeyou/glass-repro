@@ -1,0 +1,10 @@
+numpy
+pandas
+pyarrow
+pyyaml
+tqdm
+pytest
+torch
+sentence-transformers
+scikit-learn
+matplotlib

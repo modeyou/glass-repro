@@ -14,13 +14,13 @@ env/
 .ipynb_checkpoints/
 
 # Large data, preprocessed artifacts, checkpoints, logs (keep on Google Drive / local disk only)
-data/
-artifacts/
-checkpoints/
-ckpt/
-runs/
-logs/
-outputs/
+/data/
+/artifacts/
+/checkpoints/
+/ckpt/
+/runs/
+/logs/
+/outputs/
 *.parquet
 *.npy
 *.npz
