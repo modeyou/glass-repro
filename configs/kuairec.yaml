@@ -18,9 +18,12 @@ tokenizer:
   e_dim: 32
   mlp_layers: [512, 256, 128, 64]
   beta: 0.25
+  epochs: 2000
+  eval_step: 50
+  batch_size: 16384
   kmeans_init: true
   kmeans_iters: 100
-  sk_epsilons: [0.0, 0.0, 0.003]
+  sk_epsilons: [0.005, 0.005, 0.003]
   sk_iters: 50
 
 features:
