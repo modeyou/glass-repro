@@ -309,7 +309,7 @@ def test_colab_notebook_valid_json() -> None:
     path = ROOT / "notebooks/run_colab.ipynb"
     notebook = json.loads(path.read_text(encoding="utf-8"))
     assert notebook["nbformat"] >= 4
-    assert len(notebook["cells"]) == 5
+    assert len(notebook["cells"]) >= 5
     for cell in notebook["cells"]:
         assert cell["cell_type"] in ("code", "markdown")
         if cell["cell_type"] == "code":

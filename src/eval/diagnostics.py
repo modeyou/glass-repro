@@ -1,0 +1,274 @@
+"""Beam survival, retrieval gates, inference timing and run comparisons."""
+
+import time
+from itertools import islice
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+
+from src.data.dataset import GlassDataset
+from src.inference.beam_search import beam_search_generate
+from src.inference.trie import SIDTrie
+from src.tokenizer.vocab import SIDVocab
+from src.utils.io import ensure_dir, load_json
+
+
+def load_sid_datasets(cfg, splits):
+    """Resolve the same codebooks and SN variant for training and diagnostics."""
+    root = Path(cfg["dataset"]["artifact_dir"])
+    sizes = cfg["tokenizer"]["codebook_sizes"]
+    suffix = "_".join(map(str, sizes))
+    sn = int(cfg.get("features", {}).get("use_sn", False))
+    stage2 = root / f"stage2_{suffix}"
+    stage3 = root / f"stage3_{suffix}_sn{sn}"
+    vocab = SIDVocab.load(stage2 / "vocab.json")
+    if vocab.codebook_sizes != sizes:
+        raise ValueError("Stage 2 vocabulary differs from configured codebook sizes")
+    datasets = {
+        split: GlassDataset(
+            root / "stage1", stage2, stage3, split, cfg["data"]["short_seq_len"]
+        )
+        for split in splits
+    }
+    trie = SIDTrie(datasets[splits[0]].item_to_sid_tok, vocab)
+    return datasets, trie, load_json(stage2 / "sid_to_items.json")
+
+
+def compute_crp(step_prefixes: dict[int, np.ndarray], targets: np.ndarray) -> dict:
+    """Condition on the preceding beam, using the first match for repeated prefixes."""
+    if targets.ndim != 2 or targets.shape[1] != 3:
+        raise ValueError("Expected targets of shape (N, 3)")
+    n, width = len(targets), step_prefixes[0].shape[1]
+    eligible = np.ones(n, dtype=bool)
+    result = {}
+    for d in (1, 2, 3):
+        prefixes = step_prefixes[d - 1]
+        if not width or prefixes.shape != (n, width, d):
+            raise ValueError(f"Invalid beam shape at depth {d}: {prefixes.shape}")
+        matches = (prefixes == targets[:, None, :d]).all(axis=2)
+        present = matches.any(axis=1)
+        ranks = matches.argmax(axis=1) + 1
+        hits = eligible & present
+        count, survived = int(eligible.sum()), int(hits.sum())
+        result[f"eligible_{d}"] = count
+        result[f"survived_{d}"] = survived
+        result[f"survival_rate_{d}"] = survived / max(1, count)
+        result[f"CRP_{d}"] = float(ranks[hits].mean()) if survived else None
+        penalized = np.where(present, ranks, width + 1)
+        result[f"CRP_{d}_penalized"] = (
+            float(penalized[eligible].mean()) if count else None
+        )
+        eligible = present
+    for d in (1, 2):
+        a, b = result[f"CRP_{d}"], result[f"CRP_{d + 1}"]
+        result[f"delta_{d}{d + 1}"] = b - a if a is not None and b is not None else None
+    return result
+
+
+def compute_gate_vs_length(
+    gate_values: np.ndarray, ret_lengths: np.ndarray, max_len: int = 30
+) -> dict:
+    gates = np.asarray(gate_values, dtype=np.float64).ravel()
+    lengths = np.asarray(ret_lengths).ravel()
+    if gates.size != lengths.size or max_len < 0:
+        raise ValueError("Expected paired gates and lengths and nonnegative max_len")
+    keep = np.isfinite(gates)
+    gates, lengths = gates[keep], lengths[keep]
+    if not (
+        (lengths >= 0) & (lengths <= max_len) & (lengths == np.floor(lengths))
+    ).all():
+        raise ValueError("Retrieval lengths must be integers in [0, max_len]")
+
+    def stats(values):
+        return {
+            "count": int(values.size),
+            "mean_gate": float(values.mean()) if values.size else None,
+            "std_gate": float(values.std()) if values.size else None,
+        }
+
+    per_length = [
+        {"length": i, **stats(gates[lengths == i])} for i in range(max_len + 1)
+    ]
+    bins = []
+    for low in [0, *range(1, max_len + 1, 5)]:
+        high = min(low + 4, max_len) if low else 0
+        values = gates[(lengths >= low) & (lengths <= high)]
+        bins.append({"min_len": low, "max_len": high, **stats(values)})
+    r = 0.0
+    if gates.size and np.ptp(gates) and np.ptp(lengths):
+        r = float(np.corrcoef(lengths, gates)[0, 1])
+    return {"per_length": per_length, "bins": bins, "pearson_r": r}
+
+
+def beam_inputs(model, batch, device) -> dict:
+    """Transfer only the features enabled for this checkpoint."""
+    inputs = {
+        "history_tokens": batch["history_tokens"],
+        "history_mask": batch["history_mask"],
+        "all_sim_tokens": batch["sim_tokens"] if model.use_shs else None,
+        "all_sim_mask": batch["sim_mask"] if model.use_shs else None,
+        "sidtier": batch["sidtier"] if model.use_sidtier else None,
+    }
+    return {
+        k: v.to(device, non_blocking=True) if v is not None else None
+        for k, v in inputs.items()
+    }
+
+
+def amp_dtype(device: torch.device, amp: bool) -> torch.dtype | None:
+    if device.type != "cuda" or not amp:
+        return None
+    with torch.cuda.device(device):
+        if torch.cuda.is_bf16_supported(including_emulation=False):
+            return torch.bfloat16
+    return torch.float16
+
+
+@torch.inference_mode()
+def benchmark_inference_latency(
+    model,
+    loader,
+    trie,
+    constraint_mode="trie",
+    beam_size=20,
+    max_batches=10,
+    warmup_batches=2,
+    device="cpu",
+    amp=False,
+) -> dict:
+    """Time generation only, excluding loading, host transfers and warm-up."""
+    if max_batches < 1 or warmup_batches < 0:
+        raise ValueError("Expected max_batches > 0 and warmup_batches >= 0")
+    device = torch.device(device)
+    model.eval()
+    batches = samples = 0
+    elapsed = 0.0
+    dtype = amp_dtype(device, amp)
+    with torch.autocast(device.type, dtype=dtype, enabled=dtype is not None):
+        # Restart even a one-batch validation loader after warming up.
+        for timed, limit in ((False, warmup_batches), (True, max_batches)):
+            for batch in islice(loader, limit):
+                inputs = beam_inputs(model, batch, device)
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                start = time.perf_counter()
+                beam_search_generate(
+                    model,
+                    **inputs,
+                    trie=trie,
+                    constraint_mode=constraint_mode,
+                    beam_size=beam_size,
+                )
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                if timed:
+                    elapsed += time.perf_counter() - start
+                    batches += 1
+                    samples += len(inputs["history_tokens"])
+    if not samples:
+        raise ValueError("No evaluation samples to benchmark")
+    return {
+        "batches_timed": batches,
+        "samples_timed": samples,
+        "avg_batch_ms": 1000 * elapsed / batches,
+        "per_sample_ms": 1000 * elapsed / samples,
+        "throughput_samples_per_sec": samples / elapsed,
+    }
+
+
+def save_diagnostic_plots(diagnostics: dict, output_dir: str | Path) -> list[str]:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    output = ensure_dir(output_dir)
+    paths = []
+
+    def save(fig, filename):
+        path = output / filename
+        fig.savefig(path, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+        paths.append(str(path))
+
+    crp = diagnostics["crp"]
+    depths = [1, 2, 3]
+    ranks = np.array([crp[f"CRP_{d}"] for d in depths], dtype=float)
+    survival = [100 * crp[f"survival_rate_{d}"] for d in depths]
+    fig, ax = plt.subplots(figsize=(6, 3.6))
+    bars = ax.bar(depths, ranks, width=0.5, color="#3676a7", label="Mean rank")
+    ax.bar_label(bars, labels=[f"{r:.2f}" if np.isfinite(r) else "" for r in ranks])
+    ax.set(xticks=depths, xlabel="SID depth", ylabel="Rank of surviving prefix")
+    if np.isfinite(ranks).any():
+        ax.margins(y=0.25)
+    else:
+        ax.set_yticks([])
+        ax.text(0.5, 0.5, "No surviving prefixes", transform=ax.transAxes, ha="center")
+    right = ax.twinx()
+    right.plot(depths, survival, "o-", color="#c45124", label="Survival")
+    right.set(ylim=(-3, 110), ylabel="Conditional survival (%)")
+    fig.legend(loc="upper center", ncol=2, frameon=False)
+    fig.subplots_adjust(top=0.85)
+    save(fig, "crp_progression.png")
+
+    gate = diagnostics.get("gate_vs_length")
+    if gate:
+        rows = [row for row in gate["per_length"] if row["count"]]
+        x = [row["length"] for row in rows]
+        mean = np.array([row["mean_gate"] for row in rows])
+        std = np.array([row["std_gate"] for row in rows])
+        fig, ax = plt.subplots(figsize=(6, 3.6))
+        ax.fill_between(
+            x, mean - std, mean + std, alpha=0.18, color="#087f75", label="±1 SD"
+        )
+        ax.plot(x, mean, "o-", ms=4, color="#087f75", label="Mean gate")
+        ax.set(xlabel="Retrieved items", ylabel="Gate value")
+        ax.grid(axis="y", alpha=0.2)
+        ax.legend(frameon=False)
+        save(fig, "gate_vs_length.png")
+    return paths
+
+
+def summarize_runs(
+    runs_dir: str | Path, output_dir: str | Path | None = None
+) -> pd.DataFrame:
+    keys = [
+        "item_Recall@5",
+        "item_Recall@10",
+        "item_Recall@20",
+        "item_NDCG@5",
+        "item_NDCG@10",
+        "item_NDCG@20",
+        "sid_Recall@10",
+        "sid_NDCG@20",
+        "P_1",
+        "P_2_given_1",
+        "invalid_sid_rate",
+    ]
+    rows = []
+    for path in sorted(
+        Path(runs_dir).glob("*/test_metrics.json"), key=lambda p: p.parent.name
+    ):
+        metrics = load_json(path)
+        rows.append(
+            {"run": path.parent.name, **{k: metrics[k] for k in keys if k in metrics}}
+        )
+    columns = ["run", *(k for k in keys if any(k in row for row in rows))]
+    frame = pd.DataFrame(rows, columns=columns)
+    if output_dir is not None:
+        output = ensure_dir(output_dir)
+        frame.to_csv(output / "summary.csv", index=False)
+        # Avoid requiring the optional tabulate package in the Colab environment.
+        lines = [columns, ["---"] + ["---:"] * (len(columns) - 1)]
+        for name, *values in frame.itertuples(index=False, name=None):
+            lines.append(
+                [
+                    name.replace("|", r"\|"),
+                    *("" if pd.isna(v) else f"{v:.6f}" for v in values),
+                ]
+            )
+        markdown = "".join("| " + " | ".join(row) + " |\n" for row in lines)
+        (output / "summary.md").write_text(markdown, encoding="utf-8")
+    return frame
