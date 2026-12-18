@@ -3,6 +3,7 @@
 import json
 import runpy
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -223,6 +224,10 @@ def test_trainer_early_stop_and_checkpoint_tiebreak(run_dir, monkeypatch):
     monkeypatch.setattr(trainer, "evaluate", evaluate)
     trainer.fit(None, None, test_loader)
     assert len((run_dir / "train_history.jsonl").read_text().splitlines()) == 8
+    meta = load_json(run_dir / "train_meta.json")
+    assert meta["early_stopped"] is True
+    assert meta["epochs_requested"] == 12 and meta["epochs_run"] == 8
+    assert meta["best_epoch"] == 4 and meta["best_val_item_ndcg20"] == 0.5
 
 
 def test_cli_two_cpu_epochs(run_dir, monkeypatch):
@@ -297,6 +302,8 @@ def test_cli_two_cpu_epochs(run_dir, monkeypatch):
             "cpu",
             "--seed",
             "42",
+            "--num-workers",
+            "0",
             "--constraint-mode",
             "trie",
         ],
@@ -305,17 +312,38 @@ def test_cli_two_cpu_epochs(run_dir, monkeypatch):
     cfg = load_config(save_dir / "config_resolved.yaml")
     assert cfg["train"]["seed"] == 42 and cfg["train"]["batch_size"] == 2
     assert cfg["train"]["epochs"] == 2 and cfg["features"]["use_sn"]
+    assert cfg["train"]["num_workers"] == 0
     state = torch.load(
         save_dir / "best_model.pth", map_location="cpu", weights_only=True
     )
-    GLASS(VOCAB, cfg).load_state_dict(state)
+    model = GLASS(VOCAB, cfg)
+    model.load_state_dict(state)
     history = [
         json.loads(line)
         for line in (save_dir / "train_history.jsonl").read_text().splitlines()
     ]
     assert [row["epoch"] for row in history] == [1, 2]
     assert "val" not in history[0]
+    assert history[0]["val_sec"] is None and history[1]["val_sec"] > 0
+    meta = load_json(save_dir / "train_meta.json")
+    assert meta["epochs_requested"] == meta["epochs_run"] == meta["best_epoch"] == 2
+    assert meta["early_stopped"] is False
+    assert meta["best_val_item_ndcg20"] == history[1]["val"]["item_NDCG@20"]
+    assert meta["amp_dtype"] == "float32" and meta["device"] == meta["gpu_name"] == "cpu"
+    assert meta["num_params_total"] == sum(p.numel() for p in model.parameters())
+    assert meta["num_params_trainable"] == sum(
+        p.numel() for p in model.parameters() if p.requires_grad
+    )
+    assert history[0]["elapsed_sec"] < history[1]["elapsed_sec"] <= meta["total_train_sec"]
+    assert meta["test_eval_sec"] > 0
+    assert meta["total_train_sec"] + meta["test_eval_sec"] <= meta["total_sec"]
+    start = datetime.fromisoformat(meta["started_at"])
+    end = datetime.fromisoformat(meta["finished_at"])
+    assert start.tzinfo == end.tzinfo == UTC
     for row in history:
+        timestamp = datetime.fromisoformat(row["timestamp"])
+        assert start <= timestamp <= end and timestamp.tzinfo == UTC
+        assert 0 < row["epoch_sec"] <= row["elapsed_sec"]
         assert all(
             np.isfinite(row[key])
             for key in ("train_loss", "acc_0", "acc_1", "acc_2", "avg_gate")
@@ -323,4 +351,5 @@ def test_cli_two_cpu_epochs(run_dir, monkeypatch):
     for metrics in (history[1]["val"], load_json(save_dir / "test_metrics.json")):
         assert metrics["invalid_sid_rate"] == 0
         assert {"item_NDCG@20", "sid_NDCG@20"} <= metrics.keys()
-        assert all(np.isfinite(value) for value in metrics.values())
+        assert all(isinstance(v, float) and np.isfinite(v) for v in metrics.values())
+        assert metrics.keys().isdisjoint(meta)

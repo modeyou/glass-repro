@@ -39,7 +39,8 @@ class IDSeqDataset(Dataset):
         user, pos, target = self.samples[idx]
         _, short = self.store.get_history(user, pos, self.max_seq_len)
         history = np.zeros(self.max_seq_len, dtype=np.int64)
-        history[-len(short) :] = short + 1
+        if len(short):
+            history[-len(short) :] = short + 1
         items = torch.from_numpy(history)
         return {
             "history_items": items,

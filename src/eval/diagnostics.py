@@ -252,23 +252,29 @@ def summarize_runs(
         Path(runs_dir).glob("*/test_metrics.json"), key=lambda p: p.parent.name
     ):
         metrics = load_json(path)
-        rows.append(
-            {"run": path.parent.name, **{k: metrics[k] for k in keys if k in metrics}}
-        )
+        row = {"run": path.parent.name, **{k: metrics[k] for k in keys if k in metrics}}
+        meta_path = path.with_name("train_meta.json")
+        if meta_path.is_file():
+            meta = load_json(meta_path)
+            row.update(best_epoch=meta["best_epoch"], total_sec=meta["total_sec"])
+        rows.append(row)
+    keys.extend(["best_epoch", "total_sec"])
     columns = ["run", *(k for k in keys if any(k in row for row in rows))]
     frame = pd.DataFrame(rows, columns=columns)
+    if "best_epoch" in frame:
+        frame["best_epoch"] = frame["best_epoch"].astype("Int64")
     if output_dir is not None:
         output = ensure_dir(output_dir)
-        frame.to_csv(output / "summary.csv", index=False)
+        formatted = frame.copy()
+        formats = {"best_epoch": "{:d}", "total_sec": "{:.1f}"}
+        for key in columns[1:]:
+            fmt = formats.get(key, "{:.6f}")
+            formatted[key] = ["" if pd.isna(v) else fmt.format(v) for v in frame[key]]
+        formatted.to_csv(output / "summary.csv", index=False)
         # Avoid requiring the optional tabulate package in the Colab environment.
         lines = [columns, ["---"] + ["---:"] * (len(columns) - 1)]
-        for name, *values in frame.itertuples(index=False, name=None):
-            lines.append(
-                [
-                    name.replace("|", r"\|"),
-                    *("" if pd.isna(v) else f"{v:.6f}" for v in values),
-                ]
-            )
+        for name, *values in formatted.itertuples(index=False, name=None):
+            lines.append([name.replace("|", r"\|"), *values])
         markdown = "".join("| " + " | ".join(row) + " |\n" for row in lines)
         (output / "summary.md").write_text(markdown, encoding="utf-8")
     return frame

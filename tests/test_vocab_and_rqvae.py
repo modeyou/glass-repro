@@ -1,9 +1,10 @@
 """Offline CPU tests for embedding, quantization and frozen Stage 2 artifacts."""
 
+import json
 import runpy
-import subprocess
 import sys
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -213,10 +214,10 @@ def test_rqvae_backward_unequal_kmeans() -> None:
     assert mlp(x).shape == (12, 3)
 
 
-def test_cli_03_frozen_checkpoint(work_dir: Path) -> None:
+def test_cli_03_frozen_checkpoint(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = load_config(ROOT / "configs/kuairec.yaml")
     cfg["tokenizer"].update(
-        mlp_layers=[12], e_dim=4, batch_size=8, eval_step=1, kmeans_iters=3, sk_iters=5
+        mlp_layers=[12], e_dim=4, batch_size=8, eval_step=2, kmeans_iters=3, sk_iters=5
     )
     config = work_dir / "config.yaml"
     config.write_text(yaml.safe_dump(cfg), encoding="utf-8")
@@ -230,12 +231,14 @@ def test_cli_03_frozen_checkpoint(work_dir: Path) -> None:
         work_dir / "stage1/train_samples.parquet"
     )
     sizes = [3, 4, 4]
-    subprocess.run(
+    script = ROOT / "scripts/03_train_rqvae.py"
+    monkeypatch.chdir(work_dir)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(
+        sys,
+        "argv",
         [
-            sys.executable,
-            "-X",
-            "utf8",
-            str(ROOT / "scripts/03_train_rqvae.py"),
+            str(script),
             "--config",
             str(config),
             "--artifact-dir",
@@ -247,9 +250,8 @@ def test_cli_03_frozen_checkpoint(work_dir: Path) -> None:
             "--device",
             "cpu",
         ],
-        cwd=work_dir,
-        check=True,
     )
+    runpy.run_path(str(script), run_name="__main__")
     output = work_dir / "stage2_3_4_4"
     assert {p.name for p in output.iterdir()} == {
         "rqvae_best.pth",
@@ -258,6 +260,7 @@ def test_cli_03_frozen_checkpoint(work_dir: Path) -> None:
         "vocab.json",
         "sid_to_items.json",
         "rqvae_report.json",
+        "rqvae_history.jsonl",
     }
     model = RQVAE(8, sizes, layers=[12], e_dim=4)
     model.load_state_dict(torch.load(output / "rqvae_best.pth", weights_only=True))
@@ -276,5 +279,24 @@ def test_cli_03_frozen_checkpoint(work_dir: Path) -> None:
     assert group.index(2) < group.index(1) < group.index(0)
     report = load_json(output / "rqvae_report.json")
     mse = F.mse_loss(recon, x).item()
-    assert report == compute_collision_report(raw, sizes, mse)
+    expected = compute_collision_report(raw, sizes, mse)
+    assert {k: report[k] for k in expected} == expected
+    history = [
+        json.loads(line)
+        for line in (output / "rqvae_history.jsonl").read_text().splitlines()
+    ]
+    assert [row["epoch"] for row in history] == [2, 3]
+    best = min(history, key=lambda row: (row["collision_rate"], row["recon_mse"]))
+    assert report["best_epoch"] == best["epoch"]
+    assert best["recon_mse"] == mse
+    assert report["device"] == report["gpu_name"] == "cpu"
+    assert len(report["epoch_durations_sec"]) == 3
+    assert sum(report["epoch_durations_sec"]) <= report["train_sec"]
+    assert history[0]["elapsed_sec"] <= history[1]["elapsed_sec"] <= report["train_sec"]
+    start = datetime.fromisoformat(report["started_at"])
+    for row in history:
+        timestamp = datetime.fromisoformat(row["timestamp"])
+        assert start <= timestamp and timestamp.tzinfo == UTC
+        assert 0 < row["epoch_sec"] <= row["elapsed_sec"]
+        assert row["epoch_sec"] == report["epoch_durations_sec"][row["epoch"] - 1]
     assert 0 < mse < 1

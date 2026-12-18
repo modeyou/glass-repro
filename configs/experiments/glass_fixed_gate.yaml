@@ -1,0 +1,4 @@
+model:
+  use_sidtier: true
+  use_shs: true
+  gate_mode: "fixed_0.5"

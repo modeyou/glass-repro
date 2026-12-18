@@ -251,6 +251,16 @@ def train(monkeypatch, root, name):
     return out
 
 
+def test_id_dataset_empty_history(artifacts, monkeypatch):
+    dataset = IDSeqDataset(artifacts / "stage1", "train", 4)
+    empty = np.array([], dtype=np.int64)
+    monkeypatch.setattr(UserSequenceStore, "get_history", lambda *args: (empty, empty))
+    sample = dataset[0]
+    assert sample["history_items"].tolist() == [0] * 4
+    assert sample["history_mask"].tolist() == [0] * 4
+    assert sample["target_item_idx"].item() == 3
+
+
 def test_cli_06_train_baseline_all_models(artifacts, monkeypatch):
     padded = IDSeqDataset(artifacts / "stage1", "train", 4)[0]
     assert padded["history_items"].tolist() == [0, 0, 1, 2]
@@ -264,9 +274,21 @@ def test_cli_06_train_baseline_all_models(artifacts, monkeypatch):
         assert (out / "best_model.pth").stat().st_size
         cfg = load_config(out / "config_resolved.yaml")
         assert cfg["baseline"] == name
+        assert cfg["train"]["num_workers"] == 0
         history = json.loads((out / "train_history.jsonl").read_text())
         assert np.isfinite(history["train_loss"]) and "item_NDCG@20" in history["val"]
+        meta = load_json(out / "train_meta.json")
+        assert meta["started_at"] <= history["timestamp"] <= meta["finished_at"]
+        assert 0 < history["epoch_sec"] + history["val_sec"] <= history["elapsed_sec"]
+        assert history["elapsed_sec"] <= meta["total_train_sec"]
+        assert 0 < meta["test_eval_sec"] <= meta["total_sec"] - meta["total_train_sec"]
+        assert meta["epochs_requested"] == meta["epochs_run"] == meta["best_epoch"] == 1
+        assert meta["best_val_item_ndcg20"] == history["val"]["item_NDCG@20"]
+        assert meta["early_stopped"] is False and meta["amp_dtype"] == "float32"
+        assert meta["device"] == meta["gpu_name"] == "cpu"
+        assert 0 < meta["num_params_trainable"] <= meta["num_params_total"]
         metrics = load_json(out / "test_metrics.json")
+        assert metrics.keys().isdisjoint(meta)
         assert 0 <= metrics["item_NDCG@20"] <= 1
         if name == "dualgr":
             assert metrics["invalid_sid_rate"] == 0
@@ -320,7 +342,17 @@ def test_cli_07_evaluate_diagnose_and_summarize(artifacts, monkeypatch):
     table = pd.read_csv(summary / "summary.csv")
     assert table.run.tolist() == ["a_id", "glass"]
     assert pd.isna(table.loc[0, "sid_NDCG@20"]) and table.loc[0, "item_NDCG@20"] == 0.25
+    assert table.loc[0, ["best_epoch", "total_sec"]].isna().all()
+    meta = load_json(run / "train_meta.json")
+    assert table.loc[1, "best_epoch"] == meta["best_epoch"]
+    assert table.loc[1, "total_sec"] == round(meta["total_sec"], 1)
+    raw = pd.read_csv(summary / "summary.csv", dtype=str)
+    assert raw.loc[0, "item_NDCG@20"] == "0.250000"
+    assert raw.loc[1, "best_epoch"] == "1"
+    assert raw.loc[1, "total_sec"] == f"{meta['total_sec']:.1f}"
     md = (summary / "summary.md").read_text()
+    assert "| best_epoch | total_sec |" in md and "0.250000" in md
+    assert f"| 1 | {meta['total_sec']:.1f} |" in md
     assert "item_NDCG@20" in md and "a_id" in md and "glass" in md and "nan" not in md
 
 

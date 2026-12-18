@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from src.data.dataset import GlassDataset, build_dataloader
-from src.eval.trainer import GlassTrainer
+from src.eval.trainer import GlassTrainer, resolve_num_workers
 from src.inference.trie import SIDTrie
 from src.models.glass import GLASS
 from src.tokenizer.vocab import SIDVocab
@@ -26,6 +26,7 @@ def main() -> None:
     parser.add_argument("--epochs", type=int)
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--device")
+    parser.add_argument("--num-workers", type=int)
     parser.add_argument("--seed", type=int)
     parser.add_argument("--constraint-mode", choices=("none", "layer", "trie"))
     args = parser.parse_args()
@@ -45,6 +46,7 @@ def main() -> None:
         train.get("device", "cuda" if torch.cuda.is_available() else "cpu")
     )
     train["device"] = str(device)
+    train["num_workers"] = resolve_num_workers(args.num_workers, device)
     set_seed(train.get("seed", 2025))
 
     root = Path(cfg["dataset"]["artifact_dir"])
@@ -72,6 +74,7 @@ def main() -> None:
             dataset,
             batch_size,
             shuffle=training,
+            num_workers=train["num_workers"],
             pin_memory=device.type == "cuda",
         )
     trie = SIDTrie(loaders["train"].dataset.item_to_sid_tok, vocab)

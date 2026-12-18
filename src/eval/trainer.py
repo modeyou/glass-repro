@@ -1,6 +1,9 @@
 """AMP training, validation-based checkpoint selection and held-out evaluation."""
 
 import json
+import os
+import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
@@ -131,42 +134,108 @@ class GlassTrainer:
     def fit(
         self, train_loader: DataLoader, val_loader: DataLoader, test_loader: DataLoader
     ) -> dict:
-        epochs = self.train_cfg.get("epochs", 200)
-        interval = self.train_cfg.get("eval_every", 2)
-        patience = self.train_cfg.get("early_stop_patience", 50)
-        if epochs < 1 or interval < 1 or patience < 1:
-            raise ValueError(
-                "epochs, eval_every and early_stop_patience must be positive"
-            )
-        checkpoint = self.save_dir / "best_model.pth"
-        best_score = None
-        best_epoch = 0
-        with (self.save_dir / "train_history.jsonl").open(
-            "w", encoding="utf-8"
-        ) as history:
-            for epoch in range(1, epochs + 1):
-                record = {"epoch": epoch, **self.train_epoch(train_loader)}
-                validate = epoch % interval == 0 or epoch == epochs
-                if validate:
-                    val = self.evaluate(val_loader)
-                    record["val"] = val
-                    sid = val["sid_NDCG@20"]
-                    score = (val.get("item_NDCG@20", sid), sid)
-                    if best_score is None or score > best_score:
-                        best_score, best_epoch = score, epoch
-                        torch.save(self.model.state_dict(), checkpoint)
-                line = json.dumps(record, allow_nan=False)
-                print(line, file=history, flush=True)
-                print(line, flush=True)
-                if validate and epoch - best_epoch >= patience:
-                    break
+        return fit_model(
+            self.model,
+            self.cfg,
+            self.save_dir,
+            self.device,
+            self.amp_dtype if self.amp else None,
+            self.train_epoch,
+            self.evaluate,
+            train_loader,
+            val_loader,
+            test_loader,
+        )
 
-        state = torch.load(checkpoint, map_location=self.device, weights_only=True)
-        self.model.load_state_dict(state)
-        metrics = self.evaluate(test_loader)
-        save_json(metrics, self.save_dir / "test_metrics.json")
-        with (self.save_dir / "config_resolved.yaml").open(
-            "w", encoding="utf-8"
-        ) as stream:
-            yaml.safe_dump(self.cfg, stream, sort_keys=False, allow_unicode=True)
-        return metrics
+
+def resolve_num_workers(requested: int | None, device: torch.device) -> int:
+    if requested is None:
+        return 2 if device.type == "cuda" and os.name != "nt" else 0
+    if requested < 0:
+        raise ValueError("--num-workers must be nonnegative")
+    return requested
+
+
+def fit_model(
+    model,
+    cfg,
+    save_dir,
+    device,
+    dtype,
+    train_epoch,
+    evaluate,
+    train_loader,
+    val_loader,
+    test_loader,
+) -> dict:
+    """Share checkpoint selection, timing and output formats across model families."""
+    fit_start = time.perf_counter()
+    started_at = datetime.now(UTC).isoformat()
+    train = cfg["train"]
+    epochs = train.get("epochs", 200)
+    interval = train.get("eval_every", 2)
+    patience = train.get("early_stop_patience", 50)
+    if min(epochs, interval, patience) < 1:
+        raise ValueError("epochs, eval_every and early_stop_patience must be positive")
+    checkpoint = save_dir / "best_model.pth"
+    best_score = None
+    best_epoch = 0
+    with (save_dir / "train_history.jsonl").open("w", encoding="utf-8") as history:
+        for epoch in range(1, epochs + 1):
+            start = time.perf_counter()
+            record = {"epoch": epoch, **train_epoch(train_loader)}
+            record["epoch_sec"] = time.perf_counter() - start
+            record["val_sec"] = None
+            validate = epoch % interval == 0 or epoch == epochs
+            if validate:
+                start = time.perf_counter()
+                val = evaluate(val_loader)
+                record["val_sec"] = time.perf_counter() - start
+                record["val"] = val
+                # Only SID models have a secondary score to break item NDCG ties.
+                score = (val["item_NDCG@20"], val.get("sid_NDCG@20", 0.0))
+                if best_score is None or score > best_score:
+                    best_score, best_epoch = score, epoch
+                    torch.save(model.state_dict(), checkpoint)
+            record["timestamp"] = datetime.now(UTC).isoformat()
+            record["elapsed_sec"] = time.perf_counter() - fit_start
+            line = json.dumps(record, allow_nan=False)
+            print(line, file=history, flush=True)
+            print(line, flush=True)
+            if validate and epoch - best_epoch >= patience:
+                break
+
+    total_train_sec = time.perf_counter() - fit_start
+    model.load_state_dict(
+        torch.load(checkpoint, map_location=device, weights_only=True)
+    )
+    test_start = time.perf_counter()
+    metrics = evaluate(test_loader)
+    test_eval_sec = time.perf_counter() - test_start
+    meta = {
+        "started_at": started_at,
+        "finished_at": datetime.now(UTC).isoformat(),
+        "total_train_sec": total_train_sec,
+        "test_eval_sec": test_eval_sec,
+        "total_sec": time.perf_counter() - fit_start,
+        "epochs_requested": epochs,
+        "epochs_run": epoch,
+        "best_epoch": best_epoch,
+        "best_val_item_ndcg20": float(best_score[0]),
+        "early_stopped": epoch < epochs,
+        "device": str(device),
+        "gpu_name": torch.cuda.get_device_name(device)
+        if device.type == "cuda"
+        else "cpu",
+        "amp_dtype": str(dtype) if dtype is not None else "float32",
+        "num_params_total": sum(p.numel() for p in model.parameters()),
+        "num_params_trainable": sum(
+            p.numel() for p in model.parameters() if p.requires_grad
+        ),
+    }
+    with (save_dir / "config_resolved.yaml").open("w", encoding="utf-8") as stream:
+        yaml.safe_dump(cfg, stream, sort_keys=False, allow_unicode=True)
+    save_json(meta, save_dir / "train_meta.json")
+    # The launcher treats test_metrics.json as the completion artifact.
+    save_json(metrics, save_dir / "test_metrics.json")
+    return metrics

@@ -1,13 +1,11 @@
 """Train SASRec, HSTU or DualGR on the frozen KuaiRec splits."""
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
 import numpy as np
 import torch
-import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -15,9 +13,9 @@ sys.path.insert(0, str(ROOT))
 from src.data.dataset import build_dataloader
 from src.eval.diagnostics import amp_dtype, load_sid_datasets
 from src.eval.metrics import compute_item_metrics
-from src.eval.trainer import GlassTrainer
+from src.eval.trainer import GlassTrainer, fit_model, resolve_num_workers
 from src.models.baselines import HSTU, DualGR, IDSeqDataset, SASRec
-from src.utils.io import ensure_dir, load_config, save_json, set_seed
+from src.utils.io import ensure_dir, load_config, set_seed
 
 
 @torch.inference_mode()
@@ -41,11 +39,6 @@ def evaluate_items(model, loader, device, dtype):
 def fit_id_model(model, loaders, cfg, output, device):
     """Use item-only validation for ID models, which require no semantic codes."""
     train = cfg["train"]
-    epochs = train.get("epochs", 200)
-    interval = train.get("eval_every", 2)
-    patience = train.get("early_stop_patience", 50)
-    if min(epochs, interval, patience) < 1:
-        raise ValueError("epochs, eval_every and early_stop_patience must be positive")
     model.to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -54,52 +47,45 @@ def fit_id_model(model, loaders, cfg, output, device):
     )
     dtype = amp_dtype(device, train.get("amp", True))
     scaler = torch.amp.GradScaler("cuda", enabled=dtype == torch.float16)
-    checkpoint = output / "best_model.pth"
-    best, best_epoch = -1.0, 0
-    with (output / "train_history.jsonl").open("w", encoding="utf-8") as history:
-        for epoch in range(1, epochs + 1):
-            model.train()
-            total = torch.zeros((), device=device)
-            count = 0
-            for batch in loaders["train"]:
-                inputs = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-                optimizer.zero_grad(set_to_none=True)
-                with torch.autocast(
-                    device.type, dtype=dtype, enabled=dtype is not None
-                ):
-                    loss = model(**inputs)["loss"]
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(
-                    model.parameters(), 1.0, error_if_nonfinite=not scaler.is_enabled()
-                )
-                scaler.step(optimizer)
-                scaler.update()
-                size = len(batch["target_item_idx"])
-                total += loss.detach() * size
-                count += size
-            if not count or not torch.isfinite(total):
-                raise FloatingPointError("Missing or non-finite training loss")
-            record = {"epoch": epoch, "train_loss": total.item() / count}
-            validate = epoch % interval == 0 or epoch == epochs
-            if validate:
-                val = evaluate_items(model, loaders["val"], device, dtype)
-                record["val"] = val
-                if val["item_NDCG@20"] > best:
-                    best, best_epoch = val["item_NDCG@20"], epoch
-                    torch.save(model.state_dict(), checkpoint)
-            line = json.dumps(record, allow_nan=False)
-            print(line, file=history, flush=True)
-            print(line, flush=True)
-            if validate and epoch - best_epoch >= patience:
-                break
-    model.load_state_dict(
-        torch.load(checkpoint, map_location=device, weights_only=True)
+
+    def train_epoch(loader):
+        model.train()
+        total = torch.zeros((), device=device)
+        count = 0
+        for batch in loader:
+            inputs = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(device.type, dtype=dtype, enabled=dtype is not None):
+                loss = model(**inputs)["loss"]
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(), 1.0, error_if_nonfinite=not scaler.is_enabled()
+            )
+            scaler.step(optimizer)
+            scaler.update()
+            size = len(batch["target_item_idx"])
+            total += loss.detach() * size
+            count += size
+        if not count or not torch.isfinite(total):
+            raise FloatingPointError("Missing or non-finite training loss")
+        return {"train_loss": total.item() / count}
+
+    def evaluate(loader):
+        return evaluate_items(model, loader, device, dtype)
+
+    fit_model(
+        model,
+        cfg,
+        output,
+        device,
+        dtype,
+        train_epoch,
+        evaluate,
+        loaders["train"],
+        loaders["val"],
+        loaders["test"],
     )
-    metrics = evaluate_items(model, loaders["test"], device, dtype)
-    save_json(metrics, output / "test_metrics.json")
-    with (output / "config_resolved.yaml").open("w", encoding="utf-8") as stream:
-        yaml.safe_dump(cfg, stream, sort_keys=False, allow_unicode=True)
 
 
 def main():
@@ -112,6 +98,7 @@ def main():
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--seq-len", type=int)
     parser.add_argument("--device")
+    parser.add_argument("--num-workers", type=int)
     parser.add_argument("--seed", type=int)
     parser.add_argument("--constraint-mode", choices=("none", "layer", "trie"))
     args = parser.parse_args()
@@ -132,6 +119,7 @@ def main():
         args.save_dir or train.get("save_dir", ROOT / "runs" / args.model)
     )
     train.update(device=str(device), save_dir=str(output))
+    train["num_workers"] = resolve_num_workers(args.num_workers, device)
     set_seed(train.get("seed", 2025))
 
     splits = ("train", "val", "test")
@@ -173,6 +161,7 @@ def main():
             if split == "train"
             else train.get("eval_batch_size", 128),
             shuffle=split == "train",
+            num_workers=train["num_workers"],
             pin_memory=device.type == "cuda",
         )
         for split, dataset in datasets.items()

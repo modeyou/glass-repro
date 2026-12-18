@@ -1,8 +1,11 @@
 """Residual vector quantization and offline SID generation."""
 
+import json
 import logging
 import math
+import time
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 
@@ -209,6 +212,8 @@ def train_and_freeze_rqvae(
     train_item_counts: np.ndarray | None = None,
     device: str = "cpu",
 ) -> dict:
+    t0 = time.perf_counter()
+    started_at = datetime.now(UTC).isoformat()
     options = cfg["tokenizer"]
     sizes = options["codebook_sizes"]
     vocab = SIDVocab(sizes)
@@ -263,27 +268,44 @@ def train_and_freeze_rqvae(
     schedule = torch.optim.lr_scheduler.LambdaLR(optimizer, cosine_schedule)
     checkpoint = ensure_dir(output_dir) / "rqvae_best.pth"
     best = (math.inf, math.inf)
-    for epoch in range(1, epochs + 1):
-        model.train()
-        order = torch.randperm(len(items), device=device)
-        for indices in order.tensor_split(batches):
-            x = items[indices]
-            optimizer.zero_grad(set_to_none=True)
-            recon, quant_loss, _ = model(x, use_sk=True)
-            loss, _ = model.compute_loss(recon, quant_loss, x)
-            if not torch.isfinite(loss):
-                raise FloatingPointError(f"Non-finite RQ-VAE loss at epoch {epoch}")
-            loss.backward()
-            optimizer.step()
-            schedule.step()
-        if epoch % eval_step == 0 or epoch == epochs:
-            _, report = _evaluate(model, items, sizes)
-            score = (report["collision_rate"], report["recon_mse"])
-            logger.info("Epoch %d: collision %.4f, recon MSE %.6f", epoch, *score)
-            if score < best:
-                best = score
-                torch.save(model.state_dict(), checkpoint)
+    best_epoch = 0
+    epoch_durations = []
+    with (output_dir / "rqvae_history.jsonl").open("w", encoding="utf-8") as history:
+        for epoch in range(1, epochs + 1):
+            epoch_start = time.perf_counter()
+            model.train()
+            order = torch.randperm(len(items), device=device)
+            for indices in order.tensor_split(batches):
+                x = items[indices]
+                optimizer.zero_grad(set_to_none=True)
+                recon, quant_loss, _ = model(x, use_sk=True)
+                loss, _ = model.compute_loss(recon, quant_loss, x)
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f"Non-finite RQ-VAE loss at epoch {epoch}")
+                loss.backward()
+                optimizer.step()
+                schedule.step()
+            if items.is_cuda:
+                torch.cuda.synchronize(items.device)
+            epoch_durations.append(time.perf_counter() - epoch_start)
+            if epoch % eval_step == 0 or epoch == epochs:
+                _, report = _evaluate(model, items, sizes)
+                record = {
+                    "epoch": epoch,
+                    "collision_rate": report["collision_rate"],
+                    "recon_mse": report["recon_mse"],
+                    "epoch_sec": epoch_durations[-1],
+                    "elapsed_sec": time.perf_counter() - t0,
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+                print(json.dumps(record, allow_nan=False), file=history, flush=True)
+                score = (report["collision_rate"], report["recon_mse"])
+                logger.info("Epoch %d: collision %.4f, recon MSE %.6f", epoch, *score)
+                if score < best:
+                    best, best_epoch = score, epoch
+                    torch.save(model.state_dict(), checkpoint)
 
+    train_sec = time.perf_counter() - t0
     model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True))
     raw, report = _evaluate(model, items, sizes)
     tokens = vocab.encode_raw(raw)
@@ -292,5 +314,13 @@ def train_and_freeze_rqvae(
     np.save(output_dir / "item_to_sid_tok.npy", tokens)
     save_json(mapping, output_dir / "sid_to_items.json")
     vocab.save(output_dir / "vocab.json")
+    report.update(
+        started_at=started_at,
+        train_sec=train_sec,
+        epoch_durations_sec=epoch_durations,
+        device=str(device),
+        gpu_name=torch.cuda.get_device_name(device) if items.is_cuda else "cpu",
+        best_epoch=best_epoch,
+    )
     save_json(report, output_dir / "rqvae_report.json")
     return report
