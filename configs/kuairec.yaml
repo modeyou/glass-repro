@@ -7,7 +7,7 @@ data:
   watch_ratio_threshold: 1.0
   short_seq_len: 50
   min_long_seq_len: 1
-  min_user_seq_len: 65
+  min_user_seq_len: 500
   num_train_samples_per_user: 8
   train_stride: 1
   dedup_consecutive: false

@@ -67,7 +67,7 @@ def raw(work_dir: Path) -> Path:
 
 
 def test_kuairec_end_to_end_and_zero_leakage(raw: Path, work_dir: Path) -> None:
-    cfg = load_config(CONFIG)
+    cfg = load_config(CONFIG, cli_overrides={"data": {"min_user_seq_len": 65}})
     data = cfg["data"]
     stats = prepare_kuairec(raw, work_dir, cfg)
     stage = work_dir / "stage1"
