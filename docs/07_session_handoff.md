@@ -16,9 +16,9 @@
   .\.venv\Scripts\python.exe -m pytest -v tests/
   uvx ruff check src scripts tests
   ```
-- **当前最新代码状态**：
+- **当前最新代码与实验状态**：
   - `main` 分支包含 v1、v2 Phase 1（`d48ec6f`）和 **v3 Stages A–E**（`13059f2`）完整实现，**128/128 单元测试通过**，`ruff` 零错误。
-  - 用户已将 `13059f2` 推送至 GitHub，并在 **Google Colab L4 GPU** 上启动了 `notebooks/run_colab.ipynb` 的 **Cell 1 → Cell 2 → Cell 10**（预计耗时 ~90–115 分钟）。
+  - **Colab Cell 10（v3 Stages A–E）已全部跑完**（耗时 ~71 分钟），核心报告与三张诊断图已同步归档至本地 `reports/v3/` 并完整回填至 `docs/06_experiment_log_and_iterations.md`。
 
 ---
 
@@ -35,8 +35,8 @@
 | `reports` | `1VuI1Ldal-rPmFdmUtcNeaYJyKa7VCRRi` | v1 `summary.csv/md` 与诊断图表 | **严禁改动** |
 | `logs` | `1PvYggcW7j5Jv-Eil-fAqN6wIPPqhQ9o-` | v1 / v2 / v3 全部 Colab 实时运行日志 | 只读检查 |
 | `runs_v2` | `1CiTqWfH9WpgxlxzDZ17YINSo_G8wxj4g` | v2 Phase 1 全部 7 组因果消融结果 + `v1_bottleneck_report.json` + `summary.csv` | **严禁改动** |
-| `artifacts_v3` | *Cell 10 运行时自动创建在 `glass_repro/` 下* | v3 `b1_centered_text` 与 `b2_cf_text` 独立产物 | v3 专属 |
-| `runs_v3` | *Cell 10 运行时自动创建在 `glass_repro/` 下* | v3 Stage A–E 全部结果、报告与诊断图 | v3 专属 |
+| `artifacts_v3` | `1_71VdNx-sw8AJrhy5ZdI0--uK-1RdyYa` | v3 `b1_centered_text` 与 `b2_cf_text` 独立产物 | **严禁改动** |
+| `runs_v3` | `1-H01m2Ss3RxSvA7eaN8RIVcjO0KxbBmE` | v3 Stage A–E 全部结果、报告与诊断图 | **严禁改动** |
 
 ---
 
@@ -48,7 +48,7 @@
 | Cell 2 | `git clone / pull` 仓库，锁定 Colab 预装 CUDA `torch` 版本安装轻量依赖，定义 `run()`（带 Drive 实时日志） |
 | Cell 3–8 | v1 全流程（Stage 1 准备、Stage 2–3、TIGER/GLASS 训练、Baselines、诊断汇总），均已跑完归档 |
 | Cell 9 | v2 Phase 1（离线瓶颈诊断 `08_diagnose_v1_bottlenecks.py` + `centered_fixed` Tier + 7 组因果消融），已跑完归档 |
-| **Cell 10** | **v3 Stages A–E（当前正在运行）**：Stage A 展开重排 → Stage B 零穿越 CF+文本融合 RQ-VAE → Stage C `B1/B2` TIGER 配对消融 → Stage D 胜出 Tokenizer 跑 GLASS → Stage E `seed=2026` 复核 + 统一 `test` 集 7 模型终测 + 配对 Bootstrap 95% CI + 三张诊断图 |
+| **Cell 10** | **v3 Stages A–E（已跑完归档）**：Stage A 展开重排 → Stage B 零穿越 CF+文本融合 RQ-VAE → Stage C `B1/B2` TIGER 配对消融 → Stage D 胜出 Tokenizer 跑 GLASS → Stage E `seed=2026` 复核 + 统一 `test` 集 7 模型终测 + 配对 Bootstrap 95% CI + 三张诊断图 |
 
 ---
 
@@ -63,12 +63,17 @@
   - `v2_tiger_both`（`scale_logits + layer_wise_ce`）：`item_R@20=0.1150`, `item_N@20=0.0551`, `P_1=0.0409`, `P_2|1=0.4774`
   - `v2_glass_shs_only`（空桶门控修复）：`item_R@20=0.1119`, `item_N@20=0.0566`, `sid_N@20=0.0692`, `P_2|1=0.5517`
   - `v2_glass_full_centered_tier`（去均值 SID-Tier）：`item_R@5=0.0610`, `item_R@10=0.0850`, `item_R@20=0.1174`, `item_N@5=0.0438`, `item_N@20=0.0596`；**SID 口径** `sid_R@20=0.1409`, `sid_N@20=0.0686`, `P_1=0.0420`, `P_2|1=0.5849`（89 人命中在 SID→Item 展开阶段流失）。
+- **v3 关键结果（`test`, 3,790 users, `beam=20`, `joint_posterior`）**：
+  - Stage A（零重训重排）：`v2_glass_full_centered_tier` 挽回 84/89 流失命中（`0.1174/0.0596 → 0.1396/0.0685`）；`val` 探针显示 `beam=40 + joint_posterior` 可进一步升至 `0.1641/0.0752`。
+  - Stage B（严格前缀 50% SVD-CF + 50% 文本）：碰撞率 `12.03% → 3.67%`，最大桶 `78 → 15`，`SASRec` `c0_R@1` 投影 `4.96% → 8.71%`（+75.5%）；副作用为 `SN=0` 下 SHS `eval_empty_rate` 从 `2.11%` 升至 `11.01%`。
+  - Stage C（Tokenizer 消融）：`c2_b2_tiger (0.1446/0.0704)` 显著优于 `c1_b1_tiger (0.1393/0.0639)`（`ΔN@20=+0.0065, p=0.007`; `ΔN@5=+0.0079, p=0.002`）。
+  - Stage D–E（`B2 + GLASS` 与终测）：`d_glass_centered (seed=2025, 0.1456/0.0692)` 与 `e_seed2026 (seed=2026, 0.1493/0.0707)` 两颗 seed 均值 `0.1475/0.0700`；`e_seed2026` 较 v1 `glass_full` 提升 `item_N@5 +63.3% / item_R@20 +28.9% / item_N@20 +39.8%`；Top-5 统计上追平全库 `SASRec`（`p=0.534 / 0.497`）；Gate 曲线与长度呈正相关（`len=0` 精确为 `0.0`，`len=30` 达 `0.585`，`r=0.380`），CRP 单调改善（`8.23 → 7.50 → 6.69`）。
 - **已验证并解决的根因**：
   1. Tied `lm_head` 缺少 `1/√d_model` 缩放与全词表 CE 导致初始 CE=67–70；
   2. 空检索桶未屏蔽 `final_gate` 衰减短序列注意力 66.5%；
   3. 中文 BGE 余弦全 > 0.48 导致固定分桶 SID-Tier 100% 落第 4 桶（`effective_rank=0.0`）；
-  4. 逐桶全展开造成 89 人 SID 命中被挤出 Top-20（v3 Stage A 解决）；
-  5. 纯文本 SID 缺协同信号、`c0_R@1` 投影上限 4.62%、碰撞率 10.99%（v3 Stage B–D 验证）。
+  4. 逐桶全展开造成 89 人 SID 命中被挤出 Top-20（v3 Stage A `joint_posterior` 挽回 94.4%）；
+  5. 纯文本 SID 缺协同信号、碰撞率 10.99%（v3 Stage B–C 严格前缀 CF 融合将碰撞压至 3.67%，显著抬升 TIGER 排序指标），同时暴露出 `B2 + SN=0` 下 SHS 空桶率升至 11.0% 限制了 GLASS 相对 TIGER 的边际增益。
 
 ---
 
@@ -85,23 +90,13 @@
 
 ---
 
-## 6. 新对话第一步待办清单（等用户告知 Cell 10 跑完）
+## 6. 下一步可选行动清单（v3 已完结）
 
-1. **从 Drive 拉取 `runs_v3/` 全部核心报告**：
-   - 先 `gdrive readonly ls 1mHX7VnKhZZXjJ4v0IMNNikVqbldaY8kj --json` 拿到 `runs_v3` 的 folder ID。
-   - 依次（带间隔）下载并检查：
-     - `runs_v3/stageA/stageA_expansion_report.json` & `stageA_expansion_summary.md`
-     - `runs_v3/stageB_b1_centered_text.json` & `runs_v3/stageB_b2_cf_text.json`
-     - `runs_v3/final/v3_final_report.json`、`v3_final_summary.csv`、`v3_final_summary.md`
-     - `runs_v3/final/diagnostics_d_glass_centered/` 下的 `diagnostics.json` 与三张 PNG 图（CRP、Gate-vs-Length、展开损失）。
-2. **深度复盘 v3 因果结果**：
-   - 拆解 Stage A 展开重排实际回收了多少人（89 人中挽回多少、`beam=20 vs 40`）；
-   - 拆解 Stage B+C 中严格前缀 CF 融合（`B2` vs `B1`）对碰撞率、`SASRec` 投影上限及 `TIGER` 指标的净收益；
-   - 拆解 Stage D+E 中 `GLASS` 相对 `TIGER`、`v2_glass_full_centered_tier` 及 `SASRec` 的配对 Bootstrap 95% CI 与 `seed=2026` 复核稳定性；
-   - 检查 `diagnostics_d_glass_centered` 中的 CRP 退化缓解和 Gate 随检索长度上升曲线（对齐论文 Figure 4 & Section 5.5）。
-3. **沉淀归档与简历转化**：
-   - 将 v3 最终数据回填到 `docs/06_experiment_log_and_iterations.md` 并更新仓库 `README.md`；
-   - 如有需要，根据结果决定是否进入下一阶段（例如 `TAOBAO-MM` 扩展，或直接输出**推荐算法实习简历 Bullet Points + 高频面试深挖 Q&A 清单**）。
+1. **立即提交与推送**：将本次更新的 `docs/06_experiment_log_and_iterations.md`、`docs/07_session_handoff.md`、`README.md` 及 `reports/v3/` 提交并推送到 GitHub。
+2. **简历与面试转化（高 ROI）**：基于 v1 → v2 → v3 完整因果证据链（含负向/中性结果归因与 Bootstrap 显著性），产出推荐算法实习简历 Bullet Points + 高频深挖面试 Q&A。
+3. **可选延伸实验（若需进一步压榨指标或做跨数据集泛化）**：
+   - **v3.1 低成本补丁**：在 `B2` 上开启 `SN=1`（解决 11.0% SHS 空桶率）重训 `B2 + GLASS`，并在测试集评估 `beam=40 + joint_posterior`（单次 ~20 分钟 L4 算力）。
+   - **第二数据集扩展**：将已验证管线迁移至 `TAOBAO-MM` 验证跨数据集泛化。
 
 ---
 

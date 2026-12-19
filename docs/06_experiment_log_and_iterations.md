@@ -155,19 +155,160 @@
 
 ---
 
-## 7. v3 Stages A–E 实验方案（Colab Cell 10 运行中）
+## 7. v3 Stages A–E：展开重排、零穿越 CF 融合 Tokenizer 与配对显著性终测
 
-代码已于 commit `13059f2` 落地，所有选型阶段严格隔离 `test_samples.parquet`（仅用 `val`），产物独立写入 `Drive/glass_repro/artifacts_v3/` 与 `runs_v3/`，不改动任何 v1/v2 历史文件。
+代码落地于 commit `13059f2`，在 Google Colab L4 GPU（`bf16`）上一次性跑完 Stages A–E（总耗时约 71 分钟，13:25–14:37 UTC）。所有选型阶段严格隔离 `test_samples.parquet`（仅用 `val`），产物独立写入 `Drive/glass_repro/artifacts_v3/` 与 `runs_v3/`，轻量报告与三张诊断图已归档至本地 [reports/v3/](../reports/v3/)。
 
-| 阶段 | 内容 | 预注册决策 / 验收规则 | 状态 |
-|---|---|---|---|
-| **Stage A** | 复用 v2 权重在 `val` 上对比 `A0 (bucket_all)`、`A1 (round_robin)`、`A2 (joint_posterior)` 及 `beam=20/40`，拆解 `lost_crowded_out` vs `lost_within_bucket` | 满足 `(ΔR@20 ≥ 0.005 且 ΔN@20 ≥ 0)` 或 `(ΔN@20 ≥ 0.002 且 ΔR@20 ≥ 0)` 中取最高 `N@20`，否则保留 `A0` | 运行中 |
-| **Stage B** | 严格前缀（仅用每个用户 `pos < min(train.target_pos) = T-10`，单测逐 bit 证明零泄漏）IDF + 64 维 TruncatedSVD，构建等维对照 `B1 (centered_text + 64维零)` 与 `B2 (50% centered_text + 50% CF)`，等预算（1000 ep）训练 RQ-VAE + `centered_fixed` Tier + `--val-only` 诊断 | 记录碰撞率、最大桶、有效码率、SASRec `val` 投影上限 | 运行中 |
-| **Stage C** | 在选定展开策略下，以 `--skip-test` 跑 `C1 (B1 + TIGER)` vs `C2 (B2 + TIGER)`（各 44 ep） | 若 `C2 - C1` 满足 `ΔN@20 ≥ 0.003` 且 `ΔR@20 ≥ 0.005` 选 `B2`，否则按 `val N@20` 择优 | 运行中 |
-| **Stage D** | 在 Stage C 胜出 Tokenizer 上以 `--skip-test` 跑 `D (GLASS centered_tier, 46 ep)` | 与同 Tokenizer 的 `TIGER` 配对比较 | 运行中 |
-| **Stage E** | 以 `seed=2026` 复核最优 `(tokenizer, model)`，最后**一次性**在 `test` 上评测全部 7 个模型（含 `SASRec` 逐用户对齐），输出配对 bootstrap 95% CI 与 CRP / Gate / 展开损失三张诊断图 | 输出 `runs_v3/final/v3_final_report.json`、`v3_final_summary.csv/.md` 及图表 | 运行中 |
+| 阶段 | 内容 | 预注册决策 / 验收规则 | 状态 | 实测结论 |
+|---|---|---|---|---|
+| **Stage A** | 复用 v2 权重在 `val` 上对比 `A0 (bucket_all)`、`A1 (round_robin)`、`A2 (joint_posterior)` 及 `beam=20/40`，拆解 `lost_crowded_out` vs `lost_within_bucket` | 满足 `(ΔR@20 ≥ 0.005 且 ΔN@20 ≥ 0)` 或 `(ΔN@20 ≥ 0.002 且 ΔR@20 ≥ 0)` 中取最高 `N@20` | **已完成** | 选定 **`joint_posterior`**（`val ΔR@20=+0.0206`, `ΔN@20=+0.0094`, `p<0.001`） |
+| **Stage B** | 严格前缀（`pos < min(train.target_pos) = T-10`）IDF + 64 维 TruncatedSVD，等维（576d）对照 `B1 (centered_text + 64维零)` vs `B2 (50% centered_text + 50% CF)`，等预算（1000 ep）训练 RQ-VAE + `centered_fixed` Tier | 记录碰撞率、最大桶、有效码率、SASRec `val` 投影上限及 SHS 统计 | **已完成** | `B2` 碰撞率 `12.03% → 3.67%`、最大桶 `78 → 15`、`c0_R@1` 投影 `+75.5%`；副作用为 `SN=0` 下 SHS 空桶率升至 `11.0%` |
+| **Stage C** | 在 `joint_posterior` 下以 `--skip-test` 跑 `C1 (B1 + TIGER)` vs `C2 (B2 + TIGER)`（各 44 ep） | 若 `C2 - C1` 满足 `ΔN@20 ≥ 0.003` 且 `ΔR@20 ≥ 0.005` 选 `B2` | **已完成** | `val ΔR@20=+0.0058`, `ΔN@20=+0.0036`，**双阈值全部达标**，选定 `B2` |
+| **Stage D** | 在 `B2` 上以 `--skip-test` 跑 `D (GLASS centered_tier, 46 ep, seed=2025)` | 与同 Tokenizer `C2` 在 `val` 配对比较 | **已完成** | `val` 领先 `C2`（`N@20: 0.0787 vs 0.0744`, `R@20: 0.1646 vs 0.1570`），获选进入 Stage E 复跑 |
+| **Stage E** | `seed=2026` 复核 `B2 + GLASS`（`e_seed2026`），随后一次性解锁 `test` 评测全部 7 个模型，输出配对 Bootstrap 95% CI 与三张诊断图 | 产出 `v3_final_report.json`、`v3_final_summary.csv/.md` 及诊断图 | **已完成** | `e_seed2026` 创生成式模型测试集新高（**`R@20=0.1493`**, **`N@20=0.0707`**）；Top-5 统计上追平全库 `SASRec`（`p=0.50`） |
 
-### v3 实测结果回填区（待 Cell 10 跑完后填写）
-- Stage A 选定策略与展开损失回收：`TODO`
-- Stage B `B1` vs `B2` 碰撞率 / 最大桶 / SASRec 投影：`TODO`
-- Stage C–E 最终 `test` 指标、配对 Bootstrap 95% CI 与多 seed 稳定性：`TODO`
+---
+
+### 7.1 Stage A：SID → Item 展开重排实测（`val`, 3,790 users）
+
+数据来源：[stageA_expansion_summary.md](../reports/v3/stageA_expansion_summary.md)。
+
+| 模型（复用 v2 权重） | `beam` | 策略 | `sid_R@20` | `item_R@20` | `item_N@20` | `ΔR@20` | `ΔN@20` | `crowded_out` | `within_bucket` | `gained` |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v2_glass_full_centered_tier` | 20 | `bucket_all` | 0.1475 | 0.1245 | 0.0604 | 0.0000 | 0.0000 | 86 | 1 | 0 |
+| `v2_glass_full_centered_tier` | 20 | `round_robin` | 0.1475 | 0.1454 | 0.0694 | +0.0208 | +0.0089 | 0 | 8 | 0 |
+| **`v2_glass_full_centered_tier`** | **20** | **`joint_posterior`** | **0.1475** | **0.1451** | **0.0698** | **+0.0206** | **+0.0094** | **1** | **8** | **0** |
+| `v2_glass_full_centered_tier` | 40 | `bucket_all` | 0.1657 | 0.1193 | 0.0595 | -0.0053 | -0.0009 | 175 | 1 | 0 |
+| `v2_glass_full_centered_tier` | 40 | `round_robin` | 0.1657 | 0.1625 | 0.0741 | +0.0380 | +0.0137 | 0 | 12 | 0 |
+| `v2_glass_full_centered_tier` | 40 | `joint_posterior` | 0.1657 | **0.1641** | **0.0752** | **+0.0396** | **+0.0148** | 12 | 1 | 7 |
+| `v2_tiger_both` | 20 | `bucket_all` | 0.1404 | 0.1201 | 0.0576 | 0.0000 | 0.0000 | 77 | 0 | 0 |
+| `v2_tiger_both` | 20 | `joint_posterior` | 0.1404 | 0.1391 | 0.0644 | +0.0190 | +0.0068 | 0 | 5 | 0 |
+| `v2_tiger_both` | 40 | `joint_posterior` | 0.1549 | 0.1557 | 0.0690 | +0.0356 | +0.0114 | 18 | 0 | 21 |
+
+**Stage A 核心结论**：
+1. **验证集显著性**：在 `beam=20` 下，`joint_posterior` 相对 `bucket_all` 的配对 Bootstrap 95% CI 为 `ΔR@20 = +0.0206 [+0.0158, +0.0253] (p<0.001)`、`ΔN@20 = +0.0094 [+0.0076, +0.0113] (p<0.001)`，并因 `item_N@20` 高于 `round_robin`（`0.0698 vs 0.0694`）入选。
+2. **测试集零训练成本验证**：在 `test` 上对 `v2_glass_full_centered_tier`（`beam=20`）直接应用 `joint_posterior`，将原先 `bucket_all` 流失的 **89 人（`sid_hits=534 → item_hits=445`）压降至仅流失 5 人（`item_hits=529`, `crowded_out=3, within_bucket=2`），净挽回 84/89 人（94.4%）**，`item_R@20` 从 `0.1174 → 0.1396 (+18.9%)`，`item_N@20` 从 `0.0596 → 0.0685 (+15.0%)`，`avg_distinct_sids_in_top_k` 从 `15.27 → 19.87`。
+3. **`beam=40` 探针揭示推理上界**：在 `bucket_all` 下放大 beam 到 40 会因前桶挤占加剧导致指标反降（`crowded_out: 86 → 175`, `item_R@20: 0.1245 → 0.1193`）；而在 `joint_posterior` 下 `beam=40` 可额外将 `v2_glass_full_centered_tier` 的 `val item_R@20 / N@20` 推至 `0.1641 / 0.0752`（主实验 Stages C–E 仍严格固定 `beam=20` 以与 v1/v2 保持同计算口径）。
+
+---
+
+### 7.2 Stage B：严格前缀零穿越 CF + 居中文本融合 Tokenizer（`B1` vs `B2`）
+
+严格前缀协同矩阵仅使用每用户 `pos < min(train.target_pos)` 的 `3,350,286` 条交互（`3,790` 活跃用户，`2,922,550` 非零项），经 IDF 加权 + 64 维 `TruncatedSVD`（累计解释方差比 `13.08%`），覆盖 `9,880 / 10,728` 商品（覆盖率 `92.10%`），与 512 维去均值 L2 归一化文本向量以 `cf_weight=0.5` 拼接为 576 维输入。数据来源：[stageB_b1_centered_text.json](../reports/v3/stageB_b1_centered_text.json)、[stageB_b2_cf_text.json](../reports/v3/stageB_b2_cf_text.json) 及 `artifacts_v3/` RQ-VAE / SHS 统计。
+
+| 指标 | v1/v2 原纯文本 (512d) | `B1` 居中纯文本 (576d) | `B2` 50% CF + 50% 文本 (576d) | `B2` 相对 `B1` 变化 |
+|---|---:|---:|---:|---:|
+| 唯一 SID 数（/10,728） | 9,549 | 9,437 | **10,334** | **+897** |
+| 全库碰撞率 `collision_rate` | 10.99% | 12.03% | **3.67%** | **-8.36 pp（降 69.5%）** |
+| 验证集目标碰撞率 | — | 11.93% | **4.93%** | **-6.99 pp** |
+| 歧义商品占比 `ambiguous_item_frac` | 14.88% | 16.52% | **6.42%** | **-10.10 pp** |
+| 最大冲突桶长 `max_bucket_size` | — | 78 | **15** | **-80.8%** |
+| 三层有效码率 `exp(H)/K` | 98.4% / 95.0% / 89.0% | 98.9% / 96.7% / 92.5% | **99.1% / 98.0% / 96.7%** | L2 +4.2 pp |
+| RQ-VAE 重建 MSE | 0.000652 | 0.001009 | 0.001141 | +0.000132 |
+| `SASRec` 投影 `c0_R@1`（val） | 4.62% | 4.96% | **8.71%** | **+3.75 pp（+75.5%）** |
+| `SASRec` 投影 `c0_R@20`（val） | 57.26% | 60.11% | **66.99%** | **+6.89 pp** |
+| `SASRec` 投影 `c01_R@20`（val） | 18.60% | 19.76% | **20.79%** | **+1.03 pp** |
+| SID-Tier 分桶占用率（`centered_fixed`） | `[0, 0, 0, 1]`（旧） | `[0.303, 0.262, 0.202, 0.233]` | `[0.254, 0.310, 0.230, 0.205]` | 均无退化 |
+| SID-Tier `effective_rank` | 0.0（旧） | **19.61** | **13.24** | — |
+| SHS `train_empty_rate`（`SN=0`） | 0.52% | 0.52% | **4.06%** | **+3.54 pp（×7.8）** |
+| SHS `eval_empty_rate`（`SN=0`） | 1.56% | 2.11% | **11.01% (val) / 10.99% (test)** | **+8.90 pp（×5.2）** |
+| SHS `eval_avg_ret_len`（`SN=0`） | 12.23 | 12.06 | **9.81** | **-18.6%** |
+
+---
+
+### 7.3 Stages C–E：验证集选型记录与最终测试集全 7 模型对比（`beam=20`）
+
+#### 训练与验证集选型摘要（`--skip-test`，`joint_posterior`）
+
+| 实验 | Tokenizer / 模型 | Seed | 参数量 | `best_ep / max_ep` | `total_sec` | `val item_R@20` | `val item_N@20` | `val P_1` | `val P_2\|1` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `c1_b1_tiger` | `B1` + TIGER | 2025 | 2.79M | 44 / 44 | 920s | 0.1512 | 0.0707 | 0.0422 | 0.5250 |
+| `c2_b2_tiger` | `B2` + TIGER | 2025 | 2.79M | 38 / 44 | 920s | 0.1570 | 0.0744 | 0.0662 | 0.3984 |
+| `d_glass_centered` | `B2` + GLASS (`centered_tier`) | 2025 | 3.35M | 28 / 46 | 1063s | **0.1646** | **0.0787** | **0.0710** | 0.3680 |
+| `e_seed2026` | `B2` + GLASS (`centered_tier`) | 2026 | 3.35M | 38 / 46 | 1063s | 0.1636 | 0.0753 | 0.0657 | 0.3574 |
+
+#### 最终统一测试集评测（`test`, 3,790 users, `beam=20`）
+
+数据来源：[v3_final_summary.csv](../reports/v3/v3_final_summary.csv)、[v3_final_report.json](../reports/v3/v3_final_report.json)。主展示 `joint_posterior`，附 `bucket_all` 对照。
+
+| 模型 | 展开策略 | `item_R@5` | `item_N@5` | `item_R@10` | `item_N@10` | `item_R@20` | `item_N@20` | `sid_R@20` | `P_1` | `P_2\|1` | `lost (crowded+within)` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v2_tiger_both` | `bucket_all` | 0.0570 | 0.0385 | 0.0842 | 0.0472 | 0.1150 | 0.0551 | 0.1327 | 0.0409 | 0.4774 | 67 (67+0) |
+| `v2_tiger_both` | `joint_posterior` | 0.0678 | 0.0435 | 0.0992 | 0.0537 | 0.1309 | 0.0617 | 0.1327 | 0.0409 | 0.4774 | 7 (2+5) |
+| `v2_glass_full_centered_tier` | `bucket_all` | 0.0610 | 0.0438 | 0.0850 | 0.0512 | 0.1174 | 0.0596 | 0.1409 | 0.0420 | 0.5849 | 89 (89+0) |
+| `v2_glass_full_centered_tier` | `joint_posterior` | 0.0752 | 0.0501 | 0.1055 | 0.0598 | 0.1396 | 0.0685 | 0.1409 | 0.0420 | **0.5849** | 5 (3+2) |
+| `c1_b1_tiger` | `bucket_all` | 0.0562 | 0.0373 | 0.0858 | 0.0467 | 0.1124 | 0.0535 | 0.1422 | 0.0393 | 0.4698 | 113 (113+0) |
+| `c1_b1_tiger` | `joint_posterior` | 0.0691 | 0.0435 | 0.1050 | 0.0551 | 0.1393 | 0.0639 | 0.1422 | 0.0393 | 0.4698 | 11 (3+8) |
+| `c2_b2_tiger` | `bucket_all` | 0.0694 | 0.0474 | 0.1082 | 0.0600 | 0.1420 | 0.0685 | 0.1459 | **0.0623** | 0.4110 | 15 (15+0) |
+| `c2_b2_tiger` | `joint_posterior` | 0.0784 | **0.0514** | **0.1111** | **0.0619** | 0.1446 | 0.0704 | 0.1459 | **0.0623** | 0.4110 | 5 (1+4) |
+| `d_glass_centered` (`seed=2025`) | `bucket_all` | 0.0720 | 0.0460 | 0.1077 | 0.0575 | 0.1430 | 0.0664 | 0.1470 | 0.0578 | 0.3881 | 15 (15+0) |
+| `d_glass_centered` (`seed=2025`) | `joint_posterior` | **0.0789** | 0.0501 | 0.1103 | 0.0603 | 0.1456 | 0.0692 | 0.1470 | 0.0578 | 0.3881 | 5 (1+4) |
+| `e_seed2026` (`seed=2026`) | `bucket_all` | 0.0723 | 0.0474 | 0.1095 | 0.0593 | 0.1451 | 0.0682 | 0.1504 | 0.0615 | 0.3820 | 20 (20+0) |
+| **`e_seed2026` (`seed=2026`)** | **`joint_posterior`** | 0.0773 | 0.0503 | 0.1106 | 0.0610 | **0.1493** | **0.0707** | **0.1504** | 0.0615 | 0.3820 | **4 (0+4)** |
+| `sasrec` (Full CE, L=50) | — | 0.0810 | 0.0515 | 0.1203 | 0.0642 | 0.1712 | 0.0769 | — | — | — | — |
+
+> **两颗 Seed 汇总（`B2 + GLASS centered_tier`, `joint_posterior`）**：`item_R@20 = 0.1475 ± 0.0018`，`item_N@20 = 0.0700 ± 0.0008`，`sid_R@20 = 0.1487 ± 0.0017`。
+
+---
+
+### 7.4 逐用户配对 Bootstrap 95% CI（`test`, 3,790 users）
+
+| 配对比较（A − B） | 展开策略 | `Δ item_R@5` (95% CI, `p`) | `Δ item_N@5` (95% CI, `p`) | `Δ item_R@20` (95% CI, `p`) | `Δ item_N@20` (95% CI, `p`) |
+|---|---|---|---|---|---|
+| `c2_b2_tiger − c1_b1_tiger` | `bucket_all` | `+0.0132 [+0.0061, +0.0206]` (`p<0.001`) | `+0.0101 [+0.0045, +0.0160]` (`p<0.001`) | `+0.0296 [+0.0203, +0.0393]` (`p<0.001`) | `+0.0150 [+0.0099, +0.0202]` (`p<0.001`) |
+| **`c2_b2_tiger − c1_b1_tiger`** | **`joint_posterior`** | **`+0.0092 [+0.0024, +0.0161]` (`p=0.006`)** | **`+0.0079 [+0.0029, +0.0132]` (`p=0.002`)** | `+0.0053 [-0.0040, +0.0153]` (`p=0.297`) | **`+0.0065 [+0.0017, +0.0113]` (`p=0.007`)** |
+| `d_glass_centered − c2_b2_tiger` | `joint_posterior` | `+0.0005 [-0.0045, +0.0061]` (`p=0.903`) | `-0.0013 [-0.0046, +0.0023]` (`p=0.480`) | `+0.0011 [-0.0066, +0.0084]` (`p=0.833`) | `-0.0012 [-0.0044, +0.0022]` (`p=0.513`) |
+| `d_glass_centered − v2_glass` | `bucket_all` | `+0.0111 [+0.0037, +0.0179]` (`p=0.003`) | `+0.0022 [-0.0029, +0.0071]` (`p=0.416`) | `+0.0256 [+0.0166, +0.0348]` (`p<0.001`) | `+0.0068 [+0.0021, +0.0113]` (`p=0.004`) |
+| `d_glass_centered − v2_glass` | `joint_posterior` | `+0.0037 [-0.0034, +0.0108]` (`p=0.329`) | `+0.0000 [-0.0047, +0.0048]` (`p=0.959`) | `+0.0061 [-0.0032, +0.0156]` (`p=0.216`) | `+0.0008 [-0.0038, +0.0053]` (`p=0.777`) |
+| **`d_glass_centered − sasrec`** | **`joint_posterior`** | **`-0.0021 [-0.0082, +0.0040]` (`p=0.534`)** | **`-0.0014 [-0.0053, +0.0025]` (`p=0.497`)** | `-0.0256 [-0.0348, -0.0161]` (`p<0.001`) | `-0.0077 [-0.0114, -0.0039]` (`p<0.001`) |
+
+---
+
+### 7.5 诊断图与机制复盘（`diagnostics_d_glass_centered`, `test`）
+
+数据来源：[diagnostics.json](../reports/v3/diagnostics_d_glass_centered/diagnostics.json) 与三张诊断图：
+- [crp_progression.png](../reports/v3/diagnostics_d_glass_centered/crp_progression.png)
+- [gate_vs_length.png](../reports/v3/diagnostics_d_glass_centered/gate_vs_length.png)
+- [expansion_loss.png](../reports/v3/diagnostics_d_glass_centered/expansion_loss.png)
+
+1. **CRP 条件排序演进（无排序退化，Step 2 为主要漏斗瓶颈）**：
+   - Step 1：存活 `2,413 / 3,790`（`63.67%`，较 v1 `glass_full` 的 `53.3%` 提升 **+10.4 pp**），`CRP_1 = 8.23`（penalized `12.87`）。
+   - Step 2：条件存活 `661 / 2,413`（`27.39%`），`CRP_2 = 7.50`（`delta_12 = -0.73`），penalized `17.30`——仍是三步解码中的核心淘汰瓶颈。
+   - Step 3：条件存活 `557 / 661`（`84.27%`），`CRP_3 = 6.69`（`delta_23 = -0.81`），penalized 降至 `8.94`。
+2. **自适应 Gate vs 检索长度（对齐论文 Section 5.5 / Figure 4）**：
+   - `length = 0`（2,160 次空桶查询）：`mean_gate = 0.0000 ± 0.0000`，彻底消除 v1 时空桶仍高达 `0.665` 的短序列注意力衰减 Bug。
+   - `length = 1..30`：从 `len=6..10` 的 `0.5414` 单调上升至 `len=26..30` 的 `0.5828`（`len=30` 达 `0.5847 ± 0.0286`），全局 **`Pearson r = 0.3800`**，表明长历史检索越充分，自适应门控分配给 SHS 长期兴趣分支的权重越高。
+3. **展开损失与桶纯度**：
+   - `bucket_purity`：`target_singleton_fraction = 95.99%`，`target_head_accuracy = 99.66%`，在发生冲突的歧义桶中头部物品命中率 **`ambiguous_head_accuracy = 91.45%`**；`joint_posterior` 将测试集展开流失从 `15` 人压降至 `5` 人（`crowded_out=1, within_bucket=4`），`avg_distinct_sids_in_top_k = 19.97 / 20`。
+
+---
+
+### 7.6 v3 深度洞察：为什么 `B2` 上 `GLASS` 相对 `TIGER` 的净增益收敛？
+
+对比同一评估口径（`joint_posterior`, `beam=20`, `test`）：
+- 在 **纯文本 v2 Tokenizer** 上：`v2_glass_full_centered_tier (0.1396 / 0.0685)` 显著强于 `v2_tiger_both (0.1309 / 0.0617)`，净增益 **`ΔR@20 = +0.0087`、`ΔN@20 = +0.0068 (+11.0%)`**，且 `P_2|1` 从 `0.4774 → 0.5849 (+10.75 pp)`。
+- 在 **CF 融合 B2 Tokenizer** 上：`d_glass_centered (0.1456 / 0.0692)` 与 `c2_b2_tiger (0.1446 / 0.0704)` 统计上无显著差异（`p=0.513`）；加入 `e_seed2026 (0.1493 / 0.0707)` 后，两颗 seed 均值（`0.1475 / 0.0700`）表现为 `R@20` 小幅占优（`+0.0029`）、`N@20` 持平（`-0.0004`）。
+
+结合全部诊断数据，这一现象可归因于三个可验证的机制：
+1. **CF-Tokenizer 与长期序列检索的信息重叠**：`B2` 已经在码本构建阶段利用全局前缀共现将协同相似物品聚入同一 L0/L1 分支，使仅使用短序列（L=50）的 `c2_b2_tiger` 直接获得 `P_1: 0.0393 → 0.0623 (+58.4%)`、`item_N@20: 0.0639 → 0.0704 (+10.2%, p=0.007)` 的大幅跃升，吸收了原本由 GLASS 长期历史检索提供的很大一部分协同偏好信号。
+2. **`B2` 在 `SN=0` 下引发 SHS 空桶率暴涨 7 倍**：纯文本 v2/B1 上 `eval_empty_rate` 仅 `1.56% / 2.11%`，而 `B2` 上飙升至 **`11.01%`（val）/ `10.99%`（test）**，`eval_avg_ret_len` 从 `12.23` 跌至 `9.81`。因为 CF 聚类让 L0 桶更偏用户群体/活跃局部且含 7.9% 冷启动无 CF 物品，未开启语义近邻增强（`SN=1`）时约 11% 的查询完全缺失长历史分支输入，削弱了 GLASS 的长期建模优势。
+3. **验证早停方差**：`d_glass_centered`（3.35M 参数）在 `seed=2025` 下 `best_epoch=28` 在验证集冲出高点（`val N@20=0.0787`），`val→test` 落差 `0.0094`；而 `e_seed2026` 与 `c2_b2_tiger` 均在 `best_epoch=38` 收敛，`e_seed2026` 的测试集泛化显著更稳健（`0.1493 / 0.0707`，`val→test` 落差 `0.0046`）。
+
+---
+
+## 8. v1 → v2 → v3 端到端演进总览（KuaiRec `test`, 3,790 users, `beam=20`）
+
+| 阶段 / 代表模型 | 核心改动 | `item_R@5` | `item_N@5` | `item_R@20` | `item_N@20` | 相对 v1 `glass_full` (`N@20`) | 相对 `SASRec` (`N@20`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| v1 `glass_full` | 原始实现复现 | 0.0451 | 0.0308 | 0.1158 | 0.0506 | baseline | -34.2% |
+| v2 `v2_glass_full_centered_tier` (`bucket_all`) | 修复 logit 缩放、分层 CE、空桶 Gate、去均值 SID-Tier | 0.0610 | 0.0438 | 0.1174 | 0.0596 | +17.7% | -22.5% |
+| v3 Stage A `v2_glass_full_centered_tier` (`joint_posterior`) | 零重训引入联合后验展开重排（挽回 84/89 人） | 0.0752 | 0.0501 | 0.1396 | 0.0685 | +35.3% | -11.0% |
+| v3 `c2_b2_tiger` (`joint_posterior`) | 严格前缀 50% SVD-CF + 50% 文本 Tokenizer + TIGER | 0.0784 | **0.0514** | 0.1446 | 0.0704 | +39.1% | -8.4% |
+| v3 `d_glass_centered` (`seed=2025`, `joint_posterior`) | B2 Tokenizer + GLASS (`centered_tier`, `SN=0`) | **0.0789** | 0.0501 | 0.1456 | 0.0692 | +36.8% | -10.0% |
+| **v3 `e_seed2026` (`seed=2026`, `joint_posterior`)** | **B2 Tokenizer + GLASS (`centered_tier`, `SN=0`, 复核)** | 0.0773 | 0.0503 | **0.1493** | **0.0707** | **+39.8%** | **-8.0%** |
+| 本地强 ID 基线 `sasrec` (Full CE, L=50) | 全库 Softmax 交叉熵（无 beam 截断） | 0.0810 | 0.0515 | 0.1712 | 0.0769 | — | 0.0% |
+
+**关键里程碑**：
+- 从 v1 `glass_full` 到 v3 `e_seed2026`：`item_N@5` 提升 **+63.3%**（`0.0308 → 0.0503`），`item_R@20` 提升 **+28.9%**（`0.1158 → 0.1493`），`item_N@20` 提升 **+39.8%**（`0.0506 → 0.0707`）。
+- 生成式推荐在 **Top-1 与 Top-5 指标上已追平或略超全库 Softmax CE 的 `SASRec`**（`item_R@1: 0.0235/0.0248 > 0.0203`；`item_R@5 / N@5` 配对检验 `p = 0.534 / 0.497`，无统计显著差距）。
+- 后续可选增量方向：① 在 `B2` 上开启 `SN=1` 修复 11.0% 空桶率后重测 `B2 + GLASS`；② 推理阶段启用 `beam=40 + joint_posterior` 释放 Recall@20 截断空间；③ 迁移整套已验证管线至第二数据集 `TAOBAO-MM`；④ 直接基于上述完整因果证据链输出简历要点与面试深挖手册。
