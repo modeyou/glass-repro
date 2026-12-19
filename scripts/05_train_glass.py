@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT))
 
 from src.data.dataset import build_dataloader
 from src.eval.diagnostics import load_sid_datasets
+from src.eval.metrics import EXPANSION_STRATEGIES, load_train_item_counts
 from src.eval.trainer import GlassTrainer, resolve_num_workers
 from src.models.glass import GLASS
 from src.utils.io import load_config, set_seed
@@ -27,13 +28,23 @@ def main() -> None:
     parser.add_argument("--device")
     parser.add_argument("--num-workers", type=int)
     parser.add_argument("--seed", type=int)
+    parser.add_argument("--expansion-strategy", choices=EXPANSION_STRATEGIES)
+    parser.add_argument("--skip-test", action="store_true")
     parser.add_argument("--constraint-mode", choices=("none", "layer", "trie"))
     args = parser.parse_args()
 
     train_overrides = {
         key: value
         for key, value in vars(args).items()
-        if key in ("epochs", "batch_size", "device", "seed", "constraint_mode")
+        if key
+        in (
+            "epochs",
+            "batch_size",
+            "device",
+            "seed",
+            "constraint_mode",
+            "expansion_strategy",
+        )
         and value is not None
     }
     overrides = {"train": train_overrides}
@@ -50,7 +61,12 @@ def main() -> None:
 
     if len(cfg["tokenizer"]["codebook_sizes"]) != 3:
         parser.error("Expected three codebook sizes")
-    datasets, trie, mapping = load_sid_datasets(cfg, ("train", "val", "test"))
+    splits = ("train", "val") if args.skip_test else ("train", "val", "test")
+    datasets, trie, mapping = load_sid_datasets(cfg, splits)
+    counts = load_train_item_counts(
+        Path(cfg["dataset"]["artifact_dir"]) / "stage1",
+        len(datasets["train"].item_to_sid_tok),
+    )
     loaders = {}
     for split, dataset in datasets.items():
         training = split == "train"
@@ -67,8 +83,12 @@ def main() -> None:
     name = args.override.stem if args.override else "glass_full"
     save_dir = args.save_dir or Path(train.get("save_dir", ROOT / "runs" / name))
     train["save_dir"] = str(save_dir)
-    trainer = GlassTrainer(GLASS(trie.vocab, cfg), cfg, trie, mapping, save_dir, device)
-    trainer.fit(loaders["train"], loaders["val"], loaders["test"])
+    trainer = GlassTrainer(
+        GLASS(trie.vocab, cfg), cfg, trie, mapping, save_dir, device, counts
+    )
+    trainer.fit(
+        loaders["train"], loaders["val"], loaders.get("test"), skip_test=args.skip_test
+    )
     print(f"Stage 4 results saved to {save_dir}")
 
 

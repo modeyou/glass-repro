@@ -8,12 +8,22 @@ import numpy as np
 import pandas as pd
 import torch
 
-from src.data.dataset import GlassDataset
+from src.data.dataset import GlassDataset, build_dataloader
+from src.eval.metrics import (
+    analyze_expansion_loss,
+    compute_item_metrics,
+    compute_sid_metrics,
+    expand_sids_to_items,
+    load_train_item_counts,
+    per_user_item_metrics,
+)
 from src.features.sid_tier import stage3_dirname
 from src.inference.beam_search import beam_search_generate
 from src.inference.trie import SIDTrie
+from src.models.baselines import DualGR
+from src.models.glass import GLASS
 from src.tokenizer.vocab import SIDVocab
-from src.utils.io import ensure_dir, load_json
+from src.utils.io import ensure_dir, load_config, load_json
 
 
 def load_sid_datasets(cfg, splits):
@@ -133,6 +143,163 @@ def amp_dtype(device: torch.device, amp: bool) -> torch.dtype | None:
 
 
 @torch.inference_mode()
+def collect_beams(model, loader, trie, cfg, device, width, diagnose=False):
+    """One generation pass, including optional diagnostics on the same beams."""
+    train = cfg["train"]
+    dtype = amp_dtype(device, train.get("amp", True))
+    preds, scores, targets, items = [], [], [], []
+    steps = {d: [] for d in range(3)}
+    gates, lengths = [], []
+    with torch.autocast(device.type, dtype=dtype, enabled=dtype is not None):
+        for batch in loader:
+            result = beam_search_generate(
+                model,
+                **beam_inputs(model, batch, device),
+                trie=trie,
+                beam_size=width,
+                constraint_mode=train.get("constraint_mode", "trie"),
+                return_diagnostics=diagnose,
+            )
+            live = torch.isfinite(result["scores"])
+            if not live[:, 0].all():
+                raise FloatingPointError("No finite beam for at least one sample")
+            preds.append(result["preds"].cpu().numpy())
+            scores.append(result["scores"].cpu().numpy())
+            targets.append(batch["target_tokens"].numpy())
+            items.append(batch["target_item_idx"].numpy())
+            if diagnose:
+                for d, prefixes in result["step_prefixes"].items():
+                    steps[d].append(prefixes.cpu().numpy())
+                if model.use_shs:
+                    gates.append(result["step_gates"][2][live].float().cpu().numpy())
+                    lengths.append(result["ret_lengths"][live].cpu().numpy())
+    if not preds:
+        raise ValueError("Empty evaluation split")
+    truth = np.concatenate(targets)
+    diagnostics = {}
+    if diagnose:
+        diagnostics["crp"] = compute_crp(
+            {d: np.concatenate(v) for d, v in steps.items()}, truth
+        )
+        if gates:
+            diagnostics["gate_vs_length"] = compute_gate_vs_length(
+                np.concatenate(gates),
+                np.concatenate(lengths),
+                cfg.get("features", {}).get("max_retrieval_len", 30),
+            )
+    return (
+        np.concatenate(preds),
+        np.concatenate(scores),
+        truth,
+        np.concatenate(items),
+        diagnostics,
+    )
+
+
+def evaluate_sid_run(
+    run_dir, artifact_dir, split, device, strategies, widths=None, diagnose=False
+):
+    """Reuse a frozen model and its row order across all expansion policies."""
+    cfg = load_config(run_dir / "config_resolved.yaml")
+    if artifact_dir is not None:
+        cfg["dataset"]["artifact_dir"] = str(artifact_dir)
+    root = Path(cfg["dataset"]["artifact_dir"])
+    datasets, trie, mapping = load_sid_datasets(cfg, [split])
+    dataset = datasets[split]
+    counts = load_train_item_counts(root / "stage1", len(dataset.item_to_sid_tok))
+    state = torch.load(
+        run_dir / "best_model.pth", map_location="cpu", weights_only=True
+    )
+    # v1 had unscaled logits and no LayerNorm slot. GLASS upgrades the keys.
+    if "sidtier_mlp.3.weight" in state or "scale_logits" not in cfg["model"]:
+        cfg["model"].update(scale_logits=False, layer_wise_ce=False)
+    cls = DualGR if cfg.get("baseline") == "dualgr" else GLASS
+    model = cls(trie.vocab, cfg)
+    model.load_state_dict(state)
+    model.to(device).eval()
+    train = cfg["train"]
+    loader = build_dataloader(
+        dataset,
+        train.get("eval_batch_size", 128),
+        False,
+        pin_memory=device.type == "cuda",
+    )
+    reports, per_user = {}, {}
+    for width in widths or [train.get("beam_size", 20)]:
+        preds, scores, targets, items, diagnostics = collect_beams(
+            model,
+            loader,
+            trie,
+            cfg,
+            device,
+            width,
+            diagnose,
+        )
+        sid = compute_sid_metrics(preds, targets, valid_sids=trie.valid_triplets)
+        reports[width], per_user[width] = {}, {}
+        for strategy in strategies:
+            ranked = expand_sids_to_items(preds, mapping, 20, strategy, scores, counts)
+            reports[width][strategy] = {
+                "sid_metrics": sid,
+                "item_metrics": compute_item_metrics(ranked, items),
+                "expansion_loss": analyze_expansion_loss(
+                    preds, ranked, targets, items, mapping
+                ),
+            }
+            per_user[width][strategy] = per_user_item_metrics(ranked, items)
+        if diagnose:
+            diagnostics["beam_size"] = width
+            diagnostics["expansion_loss"] = {
+                s: row["expansion_loss"] for s, row in reports[width].items()
+            }
+            diagnostics["bucket_purity"] = bucket_purity(
+                mapping, counts, items, targets
+            )
+    return dataset.samples, reports, per_user, diagnostics
+
+
+def bucket_purity(mapping, counts, items, targets):
+    """Training-majority mass per SID and held-out accuracy of the bucket head."""
+    majority = sum(
+        max((int(counts[j]) for j in bucket), default=0) for bucket in mapping.values()
+    )
+    sizes, heads = [], []
+    for item, sid in zip(items, targets):
+        bucket = mapping["-".join(map(str, sid))]
+        if item not in bucket:
+            raise ValueError("Target item missing from its SID bucket")
+        sizes.append(len(bucket))
+        heads.append(item == bucket[0])
+    ambiguous = np.asarray(sizes) > 1
+    return {
+        "train_majority_mass": float(majority / counts.sum()) if counts.sum() else None,
+        "target_singleton_fraction": float((~ambiguous).mean()),
+        "target_head_accuracy": float(np.mean(heads)),
+        "ambiguous_head_accuracy": float(np.asarray(heads)[ambiguous].mean())
+        if ambiguous.any()
+        else None,
+    }
+
+
+def write_metric_summary(rows, path, title):
+    """Write portable Markdown without pandas' optional tabulate dependency."""
+    columns = list(rows[0])
+    lines = [
+        f"# {title}",
+        "",
+        "| " + " | ".join(columns) + " |",
+        "| " + " | ".join(["---"] * len(columns)) + " |",
+    ]
+    for row in rows:
+        values = [
+            f"{v:.6f}" if isinstance(v, float) else str(v).replace("|", r"\|")
+            for v in row.values()
+        ]
+        lines.append("| " + " | ".join(values) + " |")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+@torch.inference_mode()
 def benchmark_inference_latency(
     model,
     loader,
@@ -205,8 +372,17 @@ def save_diagnostic_plots(diagnostics: dict, output_dir: str | Path) -> list[str
     survival = [100 * crp[f"survival_rate_{d}"] for d in depths]
     fig, ax = plt.subplots(figsize=(6, 3.6))
     bars = ax.bar(depths, ranks, width=0.5, color="#3676a7", label="Mean rank")
-    ax.bar_label(bars, labels=[f"{r:.2f}" if np.isfinite(r) else "" for r in ranks])
     ax.set(xticks=depths, xlabel="SID depth", ylabel="Rank of surviving prefix")
+    if "expansion_loss" in diagnostics:
+        ax.plot(
+            depths,
+            [crp[f"CRP_{d}_penalized"] for d in depths],
+            "s--",
+            color="#584499",
+            label="Penalized rank",
+        )
+        ax.set_ylabel("Conditional rank")
+    ax.bar_label(bars, labels=[f"{r:.2f}" if np.isfinite(r) else "" for r in ranks])
     if np.isfinite(ranks).any():
         ax.margins(y=0.25)
     else:
@@ -215,9 +391,25 @@ def save_diagnostic_plots(diagnostics: dict, output_dir: str | Path) -> list[str
     right = ax.twinx()
     right.plot(depths, survival, "o-", color="#c45124", label="Survival")
     right.set(ylim=(-3, 110), ylabel="Conditional survival (%)")
-    fig.legend(loc="upper center", ncol=2, frameon=False)
+    fig.legend(
+        loc="upper center",
+        ncol=3 if "expansion_loss" in diagnostics else 2,
+        frameon=False,
+    )
     fig.subplots_adjust(top=0.85)
     save(fig, "crp_progression.png")
+
+    if "expansion_loss" in diagnostics:
+        losses = diagnostics["expansion_loss"]
+        labels = list(losses)
+        crowded = [losses[s]["lost_crowded_out"] for s in labels]
+        within = [losses[s]["lost_within_bucket"] for s in labels]
+        fig, ax = plt.subplots(figsize=(6, 3.6))
+        ax.bar(labels, crowded, color="#3676a7", label="Crowded out")
+        ax.bar(labels, within, bottom=crowded, color="#c45124", label="Within bucket")
+        ax.set_ylabel("Lost SID hits at 20")
+        ax.legend(frameon=False)
+        save(fig, "expansion_loss.png")
 
     gate = diagnostics.get("gate_vs_length")
     if gate:

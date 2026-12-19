@@ -202,7 +202,19 @@ def _evaluate(model: RQVAE, items: Tensor, sizes: list[int]) -> tuple[np.ndarray
     if not math.isfinite(mse):
         raise FloatingPointError("Non-finite reconstruction error during RQ-VAE evaluation")
     raw = indices.cpu().numpy().astype(np.int16)
-    return raw, compute_collision_report(raw, sizes, mse)
+    report = compute_collision_report(raw, sizes, mse)
+    _, counts = np.unique(raw, axis=0, return_counts=True)
+    ratios = []
+    for depth, size in enumerate(sizes):
+        p = np.bincount(raw[:, depth], minlength=size) / len(raw)
+        p = p[p > 0]
+        ratios.append(math.exp(float(-p @ np.log(p))) / size)
+    report.update(
+        ambiguous_item_fraction=float(counts[counts > 1].sum() / len(raw)),
+        max_bucket_size=report["max_collision_depth"],
+        layer_effective_ratios=ratios,
+    )
+    return raw, report
 
 
 def train_and_freeze_rqvae(

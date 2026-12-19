@@ -1,0 +1,3 @@
+features: {sidtier_mode: "centered_fixed"}
+model: {use_sidtier: true, use_shs: true, scale_logits: true, layer_wise_ce: true, sidtier_hidden_dim: 256, sidtier_dropout: 0.3, sidtier_layernorm: true}
+train: {epochs: 46}

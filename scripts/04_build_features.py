@@ -38,6 +38,12 @@ def main() -> None:
     parser.add_argument("--sn-top-k", type=int)
     parser.add_argument("--max-retrieval-len", type=int)
     parser.add_argument("--sidtier-mode", choices=SIDTIER_MODES)
+    parser.add_argument(
+        "--splits",
+        nargs="+",
+        choices=("train", "val", "test"),
+        default=("train", "val", "test"),
+    )
     args = parser.parse_args()
     overrides = {
         key: value
@@ -60,7 +66,7 @@ def main() -> None:
     store = UserSequenceStore.load(stage1 / "user_sequences.npz")
     samples = {
         split: pd.read_parquet(stage1 / f"{split}_samples.parquet")
-        for split in ("train", "val", "test")
+        for split in args.splits
     }
     emb = np.load(root / "stage2_emb/item_emb.npy")
     raw = np.load(stage2 / "item_to_sid_raw.npy")
@@ -98,9 +104,10 @@ def main() -> None:
         sn_threshold=options.get("sn_threshold", 10),
     )
     stats["sidtier_mode"] = mode
-    stats["sidtier_bin_occupancy"] = sidtier_bin_occupancy(
-        tiers["train"], len(options["sidtier_bins"]) - 1
-    )
+    if "train" in tiers:
+        stats["sidtier_bin_occupancy"] = sidtier_bin_occupancy(
+            tiers["train"], len(options["sidtier_bins"]) - 1
+        )
     output = ensure_dir(root / stage3_dirname(sizes, use_sn, mode))
     np.save(output / "prototypes.npy", prototypes)
     np.save(output / "code_sim_matrix.npy", sim)
@@ -109,7 +116,8 @@ def main() -> None:
         np.save(output / f"{split}_sidtier.npy", tiers[split])
         name = "train_sim_tokens.npy" if split == "train" else f"{split}_all_sim_tokens.npy"
         np.save(output / name, buckets[split])
-    save_json(stats, output / "feature_stats.json")
+    stats_file = "feature_stats.json" if "train" in tiers else "eval_feature_stats.json"
+    save_json(stats, output / stats_file)
     print(f"Stage 3 features saved to {output}")
 
 

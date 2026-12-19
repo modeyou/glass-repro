@@ -1,0 +1,2 @@
+model: {use_sidtier: false, use_shs: false, scale_logits: true, layer_wise_ce: true}
+train: {epochs: 44}

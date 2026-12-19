@@ -11,12 +11,13 @@ import torch
 import yaml
 from torch.utils.data import DataLoader
 
+from src.eval.diagnostics import collect_beams
 from src.eval.metrics import (
+    EXPANSION_STRATEGIES,
     compute_item_metrics,
     compute_sid_metrics,
     expand_sids_to_items,
 )
-from src.inference.beam_search import beam_search_generate
 from src.inference.trie import SIDTrie
 from src.models.glass import GLASS
 from src.utils.io import ensure_dir, save_json
@@ -31,9 +32,14 @@ class GlassTrainer:
         sid_to_items: dict[str, list[int]],
         save_dir: str | Path,
         device: str | torch.device,
+        item_counts: np.ndarray | None = None,
     ):
         self.cfg = cfg
         self.train_cfg = cfg["train"]
+        self.item_counts = item_counts
+        self.expansion_strategy = self.train_cfg.get("expansion_strategy", "bucket_all")
+        if self.expansion_strategy not in EXPANSION_STRATEGIES:
+            raise ValueError(f"Unknown expansion strategy: {self.expansion_strategy}")
         self.device = torch.device(device)
         self.model = model.to(self.device)
         self.trie = trie
@@ -109,44 +115,42 @@ class GlassTrainer:
         totals[4] /= count
         return dict(zip(names, totals.tolist()))
 
-    @torch.no_grad()
-    def evaluate(self, loader: DataLoader) -> dict:
-        predictions, targets, items = [], [], []
-        for batch in loader:
-            inputs = self._inputs(batch)
-            with torch.autocast(
-                self.device.type, dtype=self.amp_dtype, enabled=self.amp
-            ):
-                result = beam_search_generate(
-                    self.model,
-                    history_tokens=inputs["history_tokens"],
-                    history_mask=inputs["history_mask"],
-                    all_sim_tokens=inputs.get("sim_tokens"),
-                    all_sim_mask=inputs.get("sim_mask"),
-                    sidtier=inputs.get("sidtier"),
-                    beam_size=self.train_cfg.get("beam_size", 20),
-                    constraint_mode=self.train_cfg.get("constraint_mode", "trie"),
-                    trie=self.trie,
-                )
-            if not torch.isfinite(result["scores"][:, 0]).all():
-                raise FloatingPointError("No finite beam for at least one sample")
-            predictions.append(result["preds"].cpu().numpy())
-            targets.append(batch["target_tokens"].numpy())
-            items.append(batch["target_item_idx"].numpy())
-        if not predictions:
-            raise ValueError("Empty evaluation split")
-        preds = np.concatenate(predictions)
-        metrics = compute_sid_metrics(
-            preds,
-            np.concatenate(targets),
-            valid_sids=self.trie.valid_triplets,
+    def evaluate(
+        self, loader: DataLoader, expansion_strategy: str | None = None
+    ) -> dict:
+        strategy = (
+            self.expansion_strategy
+            if expansion_strategy is None
+            else expansion_strategy
         )
-        ranked = expand_sids_to_items(preds, self.sid_to_items)
-        metrics.update(compute_item_metrics(ranked, np.concatenate(items)))
+        preds, scores, targets, items, _ = collect_beams(
+            self.model,
+            loader,
+            self.trie,
+            self.cfg,
+            self.device,
+            self.train_cfg.get("beam_size", 20),
+        )
+        metrics = compute_sid_metrics(
+            preds, targets, valid_sids=self.trie.valid_triplets
+        )
+        ranked = expand_sids_to_items(
+            preds,
+            self.sid_to_items,
+            max_k=20,
+            strategy=strategy,
+            beam_scores=scores,
+            item_counts=self.item_counts,
+        )
+        metrics.update(compute_item_metrics(ranked, items))
         return metrics
 
     def fit(
-        self, train_loader: DataLoader, val_loader: DataLoader, test_loader: DataLoader
+        self,
+        train_loader: DataLoader,
+        val_loader: DataLoader,
+        test_loader: DataLoader | None = None,
+        skip_test: bool = False,
     ) -> dict:
         return fit_model(
             self.model,
@@ -159,6 +163,7 @@ class GlassTrainer:
             train_loader,
             val_loader,
             test_loader,
+            skip_test=skip_test,
         )
 
 
@@ -180,9 +185,12 @@ def fit_model(
     evaluate,
     train_loader,
     val_loader,
-    test_loader,
+    test_loader=None,
+    skip_test: bool = False,
 ) -> dict:
     """Share checkpoint selection, timing and output formats across model families."""
+    if not skip_test and test_loader is None:
+        raise ValueError("test_loader is required unless skip_test=True")
     fit_start = time.perf_counter()
     started_at = datetime.now(UTC).isoformat()
     train = cfg["train"]
@@ -224,8 +232,8 @@ def fit_model(
         torch.load(checkpoint, map_location=device, weights_only=True)
     )
     test_start = time.perf_counter()
-    metrics = evaluate(test_loader)
-    test_eval_sec = time.perf_counter() - test_start
+    metrics = evaluate(val_loader if skip_test else test_loader)
+    test_eval_sec = 0.0 if skip_test else time.perf_counter() - test_start
     meta = {
         "started_at": started_at,
         "finished_at": datetime.now(UTC).isoformat(),
@@ -249,7 +257,10 @@ def fit_model(
     }
     with (save_dir / "config_resolved.yaml").open("w", encoding="utf-8") as stream:
         yaml.safe_dump(cfg, stream, sort_keys=False, allow_unicode=True)
+    if skip_test:
+        meta["skipped_test"] = True
     save_json(meta, save_dir / "train_meta.json")
-    # The launcher treats test_metrics.json as the completion artifact.
-    save_json(metrics, save_dir / "test_metrics.json")
+    save_json(
+        metrics, save_dir / ("val_metrics.json" if skip_test else "test_metrics.json")
+    )
     return metrics

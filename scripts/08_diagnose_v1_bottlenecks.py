@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from src.data.dataset import GlassDataset, build_dataloader
-from src.features.sid_tier import sidtier_bin_occupancy, stage3_dirname
+from src.features.sid_tier import SIDTIER_MODES, sidtier_bin_occupancy, stage3_dirname
 from src.models.baselines import IDSeqDataset, SASRec
 from src.models.glass import GLASS
 from src.tokenizer.embedder import l2_normalize
@@ -76,8 +76,10 @@ def codebook_check(raw, sizes, targets):
         # Match Stage 2's excess-item rate, and separately measure SID ambiguity.
         "collision_rate_catalog": (len(raw) - len(unique)) / len(raw),
         "ambiguous_item_fraction_catalog": float(collision.mean()),
-        "collision_rate_val": float(collision[targets["val"]].mean()),
-        "collision_rate_test": float(collision[targets["test"]].mean()),
+        **{
+            f"collision_rate_{split}": float(collision[idx].mean())
+            for split, idx in targets.items()
+        },
     }
 
 
@@ -228,6 +230,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "configs/kuairec.yaml")
     parser.add_argument("--artifact-dir", type=Path)
+    parser.add_argument("--sidtier-mode", choices=SIDTIER_MODES, default="fixed")
+    parser.add_argument("--val-only", action="store_true")
     parser.add_argument("--sasrec-ckpt", type=Path)
     parser.add_argument("--glass-ckpt", type=Path)
     parser.add_argument("--out", type=Path)
@@ -244,7 +248,9 @@ def main():
     sizes = cfg["tokenizer"]["codebook_sizes"]
     stage1 = root / "stage1"
     stage2 = root / ("stage2_" + "_".join(map(str, sizes)))
-    stage3 = root / stage3_dirname(sizes, cfg["features"].get("use_sn", False))
+    stage3 = root / stage3_dirname(
+        sizes, cfg["features"].get("use_sn", False), args.sidtier_mode
+    )
     vocab = SIDVocab(sizes)
     raw = np.load(stage2 / "item_to_sid_raw.npy")
     tokens = np.load(stage2 / "item_to_sid_tok.npy")
@@ -257,7 +263,7 @@ def main():
     ):
         raise ValueError("Inconsistent embedding, prototype or SID tables")
     targets = {}
-    for split in ("val", "test"):
+    for split in ("val",) if args.val_only else ("val", "test"):
         frame = pd.read_parquet(
             stage1 / f"{split}_samples.parquet", columns=["target_item_idx"]
         )
