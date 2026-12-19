@@ -61,7 +61,7 @@ class DualGR(GLASS):
                 encoder_hidden_states=enc_hidden,
                 encoder_mask=enc_mask_bool,
             )
-        logits = self.lm_head(self.decoder_norm(hidden))
+        logits = self._project_logits(hidden)
         if gate is None:
             return logits, logits.new_zeros(()), None
         return logits, gate.mean(), gate.squeeze(-1)

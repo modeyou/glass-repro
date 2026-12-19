@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import torch
 from torch import Tensor
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, default_collate
 
 from src.data.kuairec import UserSequenceStore
 
@@ -20,6 +20,9 @@ class GlassDataset(Dataset):
         split: str,
         short_seq_len: int = 50,
         use_mmap: bool = True,
+        preload: bool = True,
+        include_sidtier: bool = True,
+        include_sim: bool = True,
     ) -> None:
         if split not in ("train", "val", "test"):
             raise ValueError(f"Unknown split: {split}")
@@ -28,43 +31,124 @@ class GlassDataset(Dataset):
         self.short_seq_len = short_seq_len
         self.store = UserSequenceStore.load(Path(stage1_dir) / "user_sequences.npz")
         columns = ["user_idx", "target_pos", "target_item_idx"]
-        frame = pd.read_parquet(Path(stage1_dir) / f"{split}_samples.parquet", columns=columns)
+        frame = pd.read_parquet(
+            Path(stage1_dir) / f"{split}_samples.parquet", columns=columns
+        )
         self.samples = frame[columns].to_numpy(dtype=np.int64)
         mode = "r" if use_mmap else None
-        self.item_to_sid_tok = np.load(Path(stage2_dir) / "item_to_sid_tok.npy", mmap_mode=mode)
-        self.sidtier = np.load(Path(stage3_dir) / f"{split}_sidtier.npy", mmap_mode=mode)
-        filename = "train_sim_tokens.npy" if split == "train" else f"{split}_all_sim_tokens.npy"
-        self.sim_tokens = np.load(Path(stage3_dir) / filename, mmap_mode=mode)
+        self.item_to_sid_tok = np.load(
+            Path(stage2_dir) / "item_to_sid_tok.npy", mmap_mode=mode
+        )
+        self.sidtier = (
+            np.load(Path(stage3_dir) / f"{split}_sidtier.npy", mmap_mode=mode)
+            if include_sidtier
+            else None
+        )
+        filename = (
+            "train_sim_tokens.npy"
+            if split == "train"
+            else f"{split}_all_sim_tokens.npy"
+        )
+        self.sim_tokens = (
+            np.load(Path(stage3_dir) / filename, mmap_mode=mode)
+            if include_sim
+            else None
+        )
         if (
             self.item_to_sid_tok.shape[1:] != (3,)
-            or self.sidtier.ndim != 2
-            or self.sim_tokens.ndim != (2 if split == "train" else 3)
-            or self.sim_tokens.shape[-1] % 3
-            or len(self.sidtier) != len(self)
-            or len(self.sim_tokens) != len(self)
+            or (
+                include_sidtier
+                and (self.sidtier.ndim != 2 or len(self.sidtier) != len(self))
+            )
+            or (
+                include_sim
+                and (
+                    self.sim_tokens.ndim != (2 if split == "train" else 3)
+                    or self.sim_tokens.shape[-1] % 3
+                    or len(self.sim_tokens) != len(self)
+                )
+            )
         ):
             raise ValueError(f"Inconsistent SID or feature shapes for {split}")
+        self._ram = self._preload() if preload else None
+
+    def _preload(self) -> dict[str, Tensor]:
+        users, positions, targets = self.samples.T
+        if np.any((users < 0) | (users >= self.store.num_users)):
+            raise ValueError("Invalid user_idx")
+        starts = self.store.offsets[users]
+        lengths = self.store.offsets[users + 1] - starts
+        if np.any((positions <= 0) | (positions >= lengths)):
+            raise ValueError("Invalid target_pos")
+        if np.any((targets < 0) | (targets >= len(self.item_to_sid_tok))):
+            raise ValueError("Invalid target_item_idx")
+
+        # Index the CSR histories in one pass, padding before each user's start.
+        relative = positions[:, None] + np.arange(-self.short_seq_len, 0)
+        items = self.store.items[starts[:, None] + relative.clip(min=0)]
+        history = self.item_to_sid_tok[items]
+        history[relative < 0] = 0
+        rows = {
+            "history_tokens": history.reshape(len(self), self.short_seq_len * 3),
+            "target_tokens": self.item_to_sid_tok[targets],
+            "target_item_idx": targets,
+        }
+        if self.sidtier is not None:
+            rows["sidtier"] = self.sidtier
+        if self.sim_tokens is not None:
+            rows["sim_tokens"] = self.sim_tokens
+        dtypes = {"target_item_idx": np.int64, "sidtier": np.float32}
+        return {
+            key: torch.from_numpy(
+                np.array(value, dtype=dtypes.get(key, np.int16), order="C", copy=True)
+            )
+            for key, value in rows.items()
+        }
 
     def __len__(self) -> int:
         return len(self.samples)
 
+    @staticmethod
+    def _format(rows: dict[str, Tensor]) -> dict[str, Tensor]:
+        rows["target_tokens"] = rows["target_tokens"].long()
+        for name in ("history", "sim"):
+            key = f"{name}_tokens"
+            if key in rows:
+                rows[key] = rows[key].long()
+                rows[f"{name}_mask"] = rows[key].ne(0).long()
+        return rows
+
+    def __getitems__(self, indices: list[int]) -> dict[str, Tensor]:
+        if self._ram is None:
+            return default_collate([self[i] for i in indices])
+        index = torch.as_tensor(indices, dtype=torch.long)
+        return self._format(
+            {key: value.index_select(0, index) for key, value in self._ram.items()}
+        )
+
     def __getitem__(self, idx: int) -> dict[str, Tensor]:
+        if self._ram is not None:
+            return self._format({key: value[idx] for key, value in self._ram.items()})
         user, pos, target = self.samples[idx]
         _, short = self.store.get_history(user, pos, self.short_seq_len)
         history = np.zeros((self.short_seq_len, 3), dtype=np.int64)
         history[self.short_seq_len - len(short) :] = self.item_to_sid_tok[short]
-        history_tokens = torch.from_numpy(history.ravel())
-        # Copy only the requested rows out of the read-only mappings.
-        sim_tokens = torch.tensor(self.sim_tokens[idx], dtype=torch.long)
-        return {
-            "history_tokens": history_tokens,
-            "history_mask": history_tokens.ne(0).long(),
-            "sidtier": torch.tensor(self.sidtier[idx], dtype=torch.float32),
-            "sim_tokens": sim_tokens,
-            "sim_mask": sim_tokens.ne(0).long(),
-            "target_tokens": torch.tensor(self.item_to_sid_tok[target], dtype=torch.long),
+        rows = {
+            "history_tokens": torch.from_numpy(history.ravel()),
+            "target_tokens": torch.tensor(
+                self.item_to_sid_tok[target], dtype=torch.long
+            ),
             "target_item_idx": torch.tensor(target, dtype=torch.long),
         }
+        if self.sidtier is not None:
+            rows["sidtier"] = torch.tensor(self.sidtier[idx], dtype=torch.float32)
+        if self.sim_tokens is not None:
+            rows["sim_tokens"] = torch.tensor(self.sim_tokens[idx], dtype=torch.long)
+        return self._format(rows)
+
+
+def _identity_collate(batch):
+    return batch
 
 
 def build_dataloader(
@@ -80,4 +164,5 @@ def build_dataloader(
         shuffle=shuffle,
         num_workers=num_workers,
         pin_memory=pin_memory,
+        collate_fn=_identity_collate if isinstance(dataset, GlassDataset) else None,
     )

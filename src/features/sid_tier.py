@@ -9,6 +9,22 @@ from src.data.kuairec import UserSequenceStore
 from src.features import iter_user_prefixes
 from src.tokenizer.embedder import l2_normalize
 
+SIDTIER_MODES = ("fixed", "centered_fixed", "quantile")
+
+
+def stage3_dirname(sizes: list[int], use_sn: bool, sidtier_mode: str = "fixed") -> str:
+    if sidtier_mode not in SIDTIER_MODES:
+        raise ValueError(f"Unknown sidtier_mode: {sidtier_mode}")
+    suffix = "_".join(map(str, sizes))
+    name = f"stage3_{suffix}_sn{int(use_sn)}"
+    return name if sidtier_mode == "fixed" else f"{name}_{sidtier_mode}"
+
+
+def sidtier_bin_occupancy(tiers: np.ndarray, num_bins: int) -> list[float]:
+    """Average bin mass across nonempty histories and prototypes."""
+    mass = tiers.reshape(-1, num_bins).sum(axis=0, dtype=np.float64)
+    return (mass / mass.sum() if mass.sum() else mass).tolist()
+
 
 def compute_layer0_prototypes(
     item_emb: np.ndarray, item_c0: np.ndarray, num_k0: int
@@ -33,7 +49,11 @@ def compute_sidtier_for_splits(
     prototypes: np.ndarray,
     short_seq_len: int = 50,
     bins: Sequence[float] = (-1.0, -0.1, 0.0, 0.1, 1.0),
+    sidtier_mode: str = "fixed",
+    item_c0: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
+    if sidtier_mode not in SIDTIER_MODES:
+        raise ValueError(f"Unknown sidtier_mode: {sidtier_mode}")
     edges = np.asarray(bins)
     num_bins = len(edges) - 1
     if (
@@ -44,9 +64,23 @@ def compute_sidtier_for_splits(
         or edges[-1] < 1
     ):
         raise ValueError("Expected 1 to 256 increasing bins covering [-1, 1]")
-    cos_sim = np.clip(l2_normalize(item_emb) @ l2_normalize(prototypes).T, -1.0, 1.0)
+    if sidtier_mode == "centered_fixed":
+        if item_c0 is None:
+            raise ValueError("centered_fixed requires item_c0 for the frozen assignments")
+        unit = l2_normalize(item_emb - item_emb.mean(axis=0, keepdims=True))
+        prototypes = compute_layer0_prototypes(unit, item_c0, len(prototypes))
+    else:
+        unit = l2_normalize(item_emb)
+    cos_sim = np.clip(unit @ l2_normalize(prototypes).T, -1.0, 1.0)
+    interior = edges[1:-1]
+    if sidtier_mode == "quantile":
+        interior = np.quantile(cos_sim, np.arange(1, num_bins) / num_bins)
+        # Preserve the requested width even when multiple quantiles coincide.
+        for i in range(1, len(interior)):
+            if interior[i] <= interior[i - 1]:
+                interior[i] = np.nextafter(interior[i - 1], np.inf)
     # Interior edges belong to the next bin. Both outer endpoints are inclusive.
-    item_bin_idx = np.searchsorted(edges[1:-1], cos_sim, side="right").astype(np.uint8)
+    item_bin_idx = np.searchsorted(interior, cos_sim, side="right").astype(np.uint8)
     num_k0 = len(prototypes)
     width = num_k0 * num_bins
     result = {

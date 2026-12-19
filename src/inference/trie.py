@@ -11,8 +11,11 @@ class SIDTrie:
     def __init__(self, item_to_sid_tok: np.ndarray, vocab: SIDVocab):
         if vocab.depth != 3 or item_to_sid_tok.ndim != 2 or len(item_to_sid_tok) == 0:
             raise ValueError("Expected a non-empty catalog of three-layer SIDs")
-        vocab.decode_tokens(item_to_sid_tok)
+        raw = vocab.decode_tokens(item_to_sid_tok)
         self.vocab = vocab
+        self.l2_table = torch.zeros(vocab.codebook_sizes, dtype=torch.bool)
+        self.l2_table[tuple(torch.from_numpy(raw).long().T)] = True
+        self._device_cache: dict[torch.device, tuple[Tensor, Tensor, Tensor]] = {}
         self.root_mask = torch.zeros(vocab.vocab_size, dtype=torch.bool)
         self.l1_masks = torch.zeros(
             vocab.codebook_sizes[0], vocab.vocab_size, dtype=torch.bool
@@ -30,28 +33,31 @@ class SIDTrie:
         depth: int,
         device: torch.device,
     ) -> Tensor:
+        device = torch.device(device)
+        if device not in self._device_cache:
+            self._device_cache[device] = (
+                self.root_mask.to(device),
+                self.l1_masks.to(device),
+                self.l2_table.to(device),
+            )
+        root, l1, l2 = self._device_cache[device]
         if depth == 0:
-            return self.root_mask.to(device).unsqueeze(0)
+            return root.unsqueeze(0)
         if depth not in (1, 2) or prefixes is None or prefixes.shape[1:] != (depth,):
             raise ValueError("Expected one prefix per beam matching depth 1 or 2")
+        prefixes = prefixes.to(device=device, dtype=torch.long)
+        k0, k1, _ = l2.shape
+        c0 = prefixes[:, 0] - self.vocab.offsets[0]
+        valid = (c0 >= 0) & (c0 < k0)
+        c0 = c0.clamp(0, k0 - 1)
         if depth == 1:
-            idx = (
-                prefixes[:, 0].to(device=device, dtype=torch.long)
-                - self.vocab.offsets[0]
-            )
-            size = len(self.l1_masks)
-            valid = (idx >= 0) & (idx < size)
-            return self.l1_masks.to(device)[idx.clamp(0, size - 1)] & valid[:, None]
+            return l1[c0] & valid[:, None]
 
-        rows, tokens = [], []
-        for i, prefix in enumerate(prefixes.tolist()):
-            allowed = self.l2_allowed.get(tuple(prefix), ())
-            rows.extend([i] * len(allowed))
-            tokens.extend(allowed)
-        mask = torch.zeros(
-            len(prefixes), self.vocab.vocab_size, dtype=torch.bool, device=device
-        )
-        mask[rows, tokens] = True
+        c1 = prefixes[:, 1] - self.vocab.offsets[1]
+        valid &= (c1 >= 0) & (c1 < k1)
+        start, end = self.vocab.layer_token_range(2)
+        mask = root.new_zeros(len(prefixes), self.vocab.vocab_size)
+        mask[:, start:end] = l2[c0, c1.clamp(0, k1 - 1)] & valid[:, None]
         return mask
 
 

@@ -17,6 +17,9 @@ class GLASS(nn.Module):
         model = cfg["model"]
         features = cfg.get("features", {})
         d_model = model.get("d_model", 96)
+        self.d_model = d_model
+        self.scale_logits = bool(model.get("scale_logits", True))
+        self.layer_wise_ce = bool(model.get("layer_wise_ce", True))
         dropout = model.get("dropout", 0.1)
         self.use_sidtier = model.get("use_sidtier", True)
         self.use_shs = model.get("use_shs", True)
@@ -34,12 +37,17 @@ class GLASS(nn.Module):
             tier_dim = model.get("sidtier_dim") or vocab.codebook_sizes[0] * (
                 len(bins) - 1
             )
+            width = model.get("sidtier_hidden_dim") or d_model
             self.sidtier_mlp = nn.Sequential(
-                nn.Linear(tier_dim, d_model),
+                nn.Linear(tier_dim, width),
+                nn.LayerNorm(width)
+                if model.get("sidtier_layernorm", False)
+                else nn.Identity(),
                 nn.ReLU(),
-                nn.Dropout(dropout),
-                nn.Linear(d_model, d_model),
+                nn.Dropout(model.get("sidtier_dropout", dropout)),
+                nn.Linear(width, d_model),
             )
+            self.sidtier_mlp.register_load_state_dict_pre_hook(self._upgrade_tier_keys)
 
         def blocks(count: int, decoder: bool) -> nn.ModuleList:
             return nn.ModuleList(
@@ -64,6 +72,14 @@ class GLASS(nn.Module):
         self.decoder_blocks = blocks(model.get("num_decoder_layers", 4), True)
         self.decoder_norm = T5LayerNorm(d_model)
         self.decoder_dropout = nn.Dropout(dropout)
+
+    @staticmethod
+    def _upgrade_tier_keys(module, state_dict, prefix, *args):
+        # v1 placed the output projection before the optional norm slot was added.
+        for param in ("weight", "bias"):
+            old, new = f"{prefix}3.{param}", f"{prefix}4.{param}"
+            if old in state_dict and new not in state_dict:
+                state_dict[new] = state_dict.pop(old)
 
     @property
     def n_parameters(self) -> dict[str, int]:
@@ -134,10 +150,40 @@ class GLASS(nn.Module):
             )
             if gate is not None:
                 gates.append(gate)
-        logits = self.lm_head(self.decoder_norm(hidden))
+        logits = self._project_logits(hidden)
         per_sample = torch.stack(gates).mean(dim=0) if gates else None
         avg_gate = per_sample.mean() if per_sample is not None else logits.new_zeros(())
         return logits, avg_gate, per_sample
+
+    def _project_logits(self, hidden: Tensor) -> Tensor:
+        normed = self.decoder_norm(hidden)
+        if self.scale_logits:
+            normed = normed * (self.d_model**-0.5)
+        return self.lm_head(normed)
+
+    def _compute_loss(self, logits: Tensor, labels: Tensor) -> Tensor:
+        if not self.layer_wise_ce:
+            return F.cross_entropy(
+                logits.flatten(0, 1), labels.flatten(), ignore_index=-100
+            )
+
+        losses = []
+        valid = labels.ne(-100)
+        for depth in range(self.vocab.depth):
+            start, end = self.vocab.layer_token_range(depth)
+            shifted = torch.where(valid[:, depth], labels[:, depth] - start, -100)
+            losses.append(
+                F.cross_entropy(
+                    logits[:, depth, start:end],
+                    shifted,
+                    ignore_index=-100,
+                    reduction="sum",
+                )
+            )
+        # Keep empty depths out of the mean without a host sync or a 0/0 gradient.
+        counts = valid.sum(0)
+        means = torch.stack(losses) / counts.clamp_min(1)
+        return means.sum() / counts.gt(0).sum().clamp_min(1)
 
     def forward(
         self,
@@ -167,9 +213,7 @@ class GLASS(nn.Module):
             sim_mask_bool,
             mask_step0=True,
         )
-        loss = F.cross_entropy(
-            logits.flatten(0, 1), labels.flatten(), ignore_index=-100
-        )
+        loss = self._compute_loss(logits, labels)
         return {
             "loss": loss,
             "logits": logits,

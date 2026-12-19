@@ -1,0 +1,1 @@
+model: {use_sidtier: false, use_shs: true, scale_logits: true, layer_wise_ce: true}

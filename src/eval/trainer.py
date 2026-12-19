@@ -66,6 +66,7 @@ class GlassTrainer:
     def train_epoch(self, loader: DataLoader) -> dict:
         self.model.train()
         totals = torch.zeros(5, device=self.device)
+        valid_counts = torch.zeros(3, device=self.device)
         count = 0
         for batch in loader:
             labels = batch["target_tokens"].to(self.device, non_blocking=True)
@@ -86,14 +87,27 @@ class GlassTrainer:
             self.scaler.update()
             count += len(labels)
             totals[0] += loss.detach() * len(labels)
-            totals[1:4] += (output["logits"].detach().argmax(-1) == labels).sum(0)
+            logits = output["logits"].detach()
+            if self.model.layer_wise_ce:
+                predictions = []
+                for depth in range(self.model.vocab.depth):
+                    start, end = self.model.vocab.layer_token_range(depth)
+                    predictions.append(logits[:, depth, start:end].argmax(-1) + start)
+                predicted = torch.stack(predictions, dim=1)
+            else:
+                predicted = logits.argmax(-1)
+            valid_counts += labels.ne(-100).sum(0)
+            totals[1:4] += predicted.eq(labels).sum(0)
             totals[4] += output["avg_gate"].detach() * len(labels)
         if not count:
             raise ValueError("Empty training split")
         if not torch.isfinite(totals).all():
             raise FloatingPointError("Non-finite training statistics")
         names = ("train_loss", "acc_0", "acc_1", "acc_2", "avg_gate")
-        return dict(zip(names, (totals / count).tolist()))
+        totals[1:4] /= valid_counts.clamp_min(1)
+        totals[0] /= count
+        totals[4] /= count
+        return dict(zip(names, totals.tolist()))
 
     @torch.no_grad()
     def evaluate(self, loader: DataLoader) -> dict:
@@ -174,7 +188,7 @@ def fit_model(
     train = cfg["train"]
     epochs = train.get("epochs", 200)
     interval = train.get("eval_every", 2)
-    patience = train.get("early_stop_patience", 50)
+    patience = train.get("early_stop_patience", 25)
     if min(epochs, interval, patience) < 1:
         raise ValueError("epochs, eval_every and early_stop_patience must be positive")
     checkpoint = save_dir / "best_model.pth"

@@ -200,13 +200,18 @@ class DualAwareT5Block(nn.Module):
                 step_mask = hidden_states.new_ones(1, length, 1)
                 if mask_step0:
                     step_mask[:, 0, :] = 0
-                masked_sim = sim * step_mask
+                if encoder_mask_sim is not None:
+                    has_sim = encoder_mask_sim.bool().any(-1).to(hidden_states.dtype)[:, None, None]
+                else:
+                    has_sim = hidden_states.new_ones(batch, 1, 1)
+                active_mask = step_mask * has_sim
+                masked_sim = sim * active_mask
                 if self.gate_mode == "fixed_0.5":
                     gate = torch.full_like(hist, 0.5)
                 else:
                     first = hist if self.gate_input == "paper" else normed
                     gate = self.gate(torch.cat([first, masked_sim], dim=-1)).sigmoid()
-                final_gate = gate * step_mask
+                final_gate = gate * active_mask
                 fused = (1 - final_gate) * hist + final_gate * masked_sim
                 per_sample_gate = (
                     final_gate[:, 1:].mean(dim=(1, 2))

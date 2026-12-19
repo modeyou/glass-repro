@@ -15,7 +15,13 @@ from src.features.semantic_search import (
     build_shs_features,
     compute_code_sim_and_neighbors,
 )
-from src.features.sid_tier import compute_layer0_prototypes, compute_sidtier_for_splits
+from src.features.sid_tier import (
+    SIDTIER_MODES,
+    compute_layer0_prototypes,
+    compute_sidtier_for_splits,
+    sidtier_bin_occupancy,
+    stage3_dirname,
+)
 from src.tokenizer.vocab import SIDVocab
 from src.utils.io import ensure_dir, load_config, save_json
 
@@ -31,11 +37,12 @@ def main() -> None:
     parser.add_argument("--sn-threshold", type=int)
     parser.add_argument("--sn-top-k", type=int)
     parser.add_argument("--max-retrieval-len", type=int)
+    parser.add_argument("--sidtier-mode", choices=SIDTIER_MODES)
     args = parser.parse_args()
     overrides = {
         key: value
         for key, value in vars(args).items()
-        if key in ("use_sn", "sn_threshold", "sn_top_k", "max_retrieval_len")
+        if key in ("use_sn", "sn_threshold", "sn_top_k", "max_retrieval_len", "sidtier_mode")
         and value is not None
     }
     cfg = load_config(args.config, cli_overrides={"features": overrides})
@@ -48,6 +55,7 @@ def main() -> None:
     stage1, stage2 = root / "stage1", root / f"stage2_{suffix}"
     options = cfg["features"]
     use_sn = options.get("use_sn", False)
+    mode = options.get("sidtier_mode", "fixed")
     short_len = cfg["data"]["short_seq_len"]
     store = UserSequenceStore.load(stage1 / "user_sequences.npz")
     samples = {
@@ -74,7 +82,8 @@ def main() -> None:
         raise ValueError("features.sn_source must be prototypes or codebook")
     sim, neighbors = compute_code_sim_and_neighbors(vectors, options.get("sn_top_k", 3))
     tiers = compute_sidtier_for_splits(
-        store, samples, emb, prototypes, short_len, options["sidtier_bins"]
+        store, samples, emb, prototypes, short_len, options["sidtier_bins"],
+        sidtier_mode=mode, item_c0=raw[:, 0],
     )
     buckets, stats = build_shs_features(
         store,
@@ -88,7 +97,11 @@ def main() -> None:
         use_sn=use_sn,
         sn_threshold=options.get("sn_threshold", 10),
     )
-    output = ensure_dir(root / f"stage3_{suffix}_sn{int(use_sn)}")
+    stats["sidtier_mode"] = mode
+    stats["sidtier_bin_occupancy"] = sidtier_bin_occupancy(
+        tiers["train"], len(options["sidtier_bins"]) - 1
+    )
+    output = ensure_dir(root / stage3_dirname(sizes, use_sn, mode))
     np.save(output / "prototypes.npy", prototypes)
     np.save(output / "code_sim_matrix.npy", sim)
     np.save(output / "neighbor_table.npy", neighbors)

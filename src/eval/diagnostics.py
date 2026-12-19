@@ -9,6 +9,7 @@ import pandas as pd
 import torch
 
 from src.data.dataset import GlassDataset
+from src.features.sid_tier import stage3_dirname
 from src.inference.beam_search import beam_search_generate
 from src.inference.trie import SIDTrie
 from src.tokenizer.vocab import SIDVocab
@@ -20,15 +21,20 @@ def load_sid_datasets(cfg, splits):
     root = Path(cfg["dataset"]["artifact_dir"])
     sizes = cfg["tokenizer"]["codebook_sizes"]
     suffix = "_".join(map(str, sizes))
-    sn = int(cfg.get("features", {}).get("use_sn", False))
+    features = cfg.get("features", {})
+    model = cfg.get("model", {})
     stage2 = root / f"stage2_{suffix}"
-    stage3 = root / f"stage3_{suffix}_sn{sn}"
+    stage3 = root / stage3_dirname(
+        sizes, features.get("use_sn", False), features.get("sidtier_mode", "fixed")
+    )
     vocab = SIDVocab.load(stage2 / "vocab.json")
     if vocab.codebook_sizes != sizes:
         raise ValueError("Stage 2 vocabulary differs from configured codebook sizes")
     datasets = {
         split: GlassDataset(
-            root / "stage1", stage2, stage3, split, cfg["data"]["short_seq_len"]
+            root / "stage1", stage2, stage3, split, cfg["data"]["short_seq_len"],
+            include_sidtier=model.get("use_sidtier", True),
+            include_sim=model.get("use_shs", True),
         )
         for split in splits
     }

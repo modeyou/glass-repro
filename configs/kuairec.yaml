@@ -27,6 +27,7 @@ tokenizer:
   sk_iters: 50
 
 features:
+  sidtier_mode: "fixed"
   sidtier_bins: [-1.0, -0.1, 0.0, 0.1, 1.0]
   max_retrieval_len: 30
   use_sn: false
@@ -34,6 +35,8 @@ features:
   sn_threshold: 10
 
 model:
+  scale_logits: true
+  layer_wise_ce: true
   d_model: 96
   num_heads: 8
   d_kv: 32
@@ -54,7 +57,7 @@ train:
   weight_decay: 0.01
   epochs: 200
   eval_every: 2
-  early_stop_patience: 50
+  early_stop_patience: 25
   amp: true
   beam_size: 20
   constraint_mode: "trie"
