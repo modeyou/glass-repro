@@ -1,0 +1,23 @@
+features: {use_sn: false}
+model:
+  use_sidtier: false
+  use_shs: false
+  scale_logits: true
+  layer_wise_ce: true
+  aligned_init: true
+  short_encoder_mode: "item"
+train:
+  seed: 2025
+  epochs: 60
+  eval_every: 2
+  early_stop_patience: 60
+  batch_size: 256
+  eval_batch_size: 32
+  decoder_chunk_size: 1024
+  lr: 1.0e-4
+  weight_decay: 0.01
+  amp: true
+  expansion_strategy: "joint_posterior"
+  val_beam_widths: [64, 48, 40]
+  val_secondary_beam_widths: [20, 20, 20]
+  deterministic_loader: true

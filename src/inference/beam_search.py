@@ -63,7 +63,12 @@ def beam_search_generate(
     encoded, mask = model.forward_encoder(history_tokens, history_mask, sidtier=sidtier)
     ids = torch.full((batch, 1), vocab.bos_id, dtype=torch.long, device=device)
     logits, _, _ = model.forward_decoder(
-        ids, encoded, mask, sim_hidden=None, sim_mask_bool=None
+        ids,
+        encoded,
+        mask,
+        sim_hidden=None,
+        sim_mask_bool=None,
+        **({"sidtier": sidtier} if model.use_sidtier else {}),
     )
     allowed = build_constraint_mask(vocab, constraint_mode, 0, batch, device, trie=trie)
     scores, first = _topk(_log_probs(logits[:, -1], allowed), width)

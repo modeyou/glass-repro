@@ -26,6 +26,7 @@ from src.eval.metrics import (
     per_user_item_metrics,
 )
 from src.inference.v4_probe import (
+    collect_teacher_forced_fusion_diagnostics,
     exact_full_catalog_rank,
     staged_beam_search_generate,
     summarize_step2_breakdown,
@@ -71,12 +72,19 @@ def parse_args():
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--decoder-chunk-size", type=int, default=1024)
     parser.add_argument("--beam-grid", nargs="+", type=widths_arg, default=GRID)
+    parser.add_argument("--wide-beam", type=widths_arg)
+    parser.add_argument("--include-stepwise-shs", action="store_true")
     parser.add_argument("--skip-exact", action="store_true")
     parser.add_argument("--skip-counterfactuals", action="store_true")
     parser.add_argument("--compare", action="append", default=[], metavar="CAND:REF")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--device")
     args = parser.parse_args()
+    if args.wide_beam is None:
+        alternatives = list(dict.fromkeys(w for w in args.beam_grid if w != BASE))
+        args.wide_beam = alternatives[0] if len(alternatives) == 1 else WIDE
+    elif args.wide_beam not in args.beam_grid:
+        args.beam_grid = [*args.beam_grid, args.wide_beam]
     if min(args.batch_size, args.decoder_chunk_size) < 1:
         parser.error("Batch and chunk sizes must be positive")
     specs = {}
@@ -142,7 +150,14 @@ class FrozenRun:
 
     @torch.inference_mode()
     def evaluate(
-        self, widths=BASE, *, alphas=(1.0, 1.0), mode="on", tier=None, exact=False
+        self,
+        widths=BASE,
+        *,
+        alphas=(1.0, 1.0),
+        mode="on",
+        tier=None,
+        exact=False,
+        shs_step_scope="both",
     ):
         device = self.device
         if device.type == "cuda":
@@ -179,6 +194,7 @@ class FrozenRun:
                     trie=self.trie,
                     trie_alphas=alphas,
                     shs_mode=mode,
+                    shs_step_scope=shs_step_scope,
                     target_sids=batch["target_tokens"].to(device),
                     decoder_chunk_size=self.chunk,
                 )
@@ -260,17 +276,17 @@ class FrozenRun:
         }
 
 
-def counterfactuals(run, base, wide, wide_widths):
+def counterfactuals(run, base, wide, wide_widths, include_stepwise_shs=False):
     trie = {"1.0,1.0": base.summary}
     for alpha in ((0.0, 1.0), (1.0, 0.0), (0.0, 0.0), (0.5, 0.5)):
         trie[label(alpha)] = run.evaluate(alphas=alpha).summary
     results = {"trie": trie}
     if run.model.use_shs:
-        shs = {}
-        for widths, original in ((BASE, base), (wide_widths, wide)):
+
+        def shs_modes(widths, original, scope="both"):
             modes = {"on": original or run.evaluate(widths)}
             for mode in ("off", "true_only", "wrong_only"):
-                modes[mode] = run.evaluate(widths, mode=mode)
+                modes[mode] = run.evaluate(widths, mode=mode, shs_step_scope=scope)
             comparisons = {}
             for cand, ref in (
                 ("true_only", "off"),
@@ -280,27 +296,45 @@ def counterfactuals(run, base, wide, wide_widths):
                 comparisons[f"{cand}:{ref}"] = paired(
                     modes[cand].metrics, modes[ref].metrics
                 )
-            shs[label(widths)] = {
+            return {
                 "modes": {key: v.summary for key, v in modes.items()},
                 "paired_bootstrap": comparisons,
             }
-        results["shs"] = shs
+
+        results["shs"] = {
+            label(BASE): shs_modes(BASE, base),
+            label(wide_widths): shs_modes(wide_widths, wide),
+        }
+        if include_stepwise_shs:
+            results["shs_stepwise"] = {
+                scope: shs_modes(wide_widths, wide, scope)
+                for scope in ("c1_only", "c2_only")
+            }
     if run.model.use_sidtier:
         source, variants = run.tier_variants()
-        rows = {"original": base.summary}
-        comparisons = {}
-        for name, tiers in variants.items():
-            variant = run.evaluate(tier=tiers)
-            rows[name] = variant.summary
-            comparisons[f"{name}:original"] = paired(
-                variant.metrics | variant.step0, base.metrics | base.step0
-            )
-        results["sidtier"] = {
-            "mean_tier_source": source,
-            "seed": 2025,
-            "modes": rows,
-            "paired_bootstrap": comparisons,
-        }
+
+        def tier_modes(widths, original):
+            rows = {"original": original.summary}
+            comparisons = {}
+            for name, tiers in variants.items():
+                variant = run.evaluate(widths, tier=tiers)
+                rows[name] = variant.summary
+                comparisons[f"{name}:original"] = paired(
+                    variant.metrics | variant.step0, original.metrics | original.step0
+                )
+            return {
+                "mean_tier_source": source,
+                "seed": 2025,
+                "modes": rows,
+                "paired_bootstrap": comparisons,
+            }
+
+        results["sidtier"] = tier_modes(BASE, base)
+        if wide is not None:
+            results["sidtier_wide"] = {
+                "search": label(wide_widths),
+                **tier_modes(wide_widths, wide),
+            }
     return results
 
 
@@ -308,11 +342,9 @@ def evaluate_run(name, root, folder, args):
     run = FrozenRun(root, folder, args)
     curve, breakdown, comparisons = {}, {}, {}
     rankings = {}
-    # For a two-point sweep, reuse its second beam for both CIs and interventions.
-    alternatives = list(dict.fromkeys(w for w in args.beam_grid if w != BASE))
-    wide = alternatives[0] if len(alternatives) == 1 else WIDE
+    wide = args.wide_beam
     # The baseline is also needed for custom grids and the paired comparisons.
-    for widths in [BASE, *alternatives]:
+    for widths in dict.fromkeys([BASE, *args.beam_grid]):
         key = label(widths)
         print(f"{name} · beam {key}", flush=True)
         result = run.evaluate(widths)
@@ -337,10 +369,15 @@ def evaluate_run(name, root, folder, args):
         "step2_breakdown": breakdown,
         "vs_20_20_20": comparisons,
     }
+    diagnostics = collect_teacher_forced_fusion_diagnostics(
+        run.model, run.loader, run.device, run.dtype
+    )
+    if diagnostics:
+        report["fusion_diagnostics"] = diagnostics
     if not args.skip_counterfactuals:
         print(f"{name} · counterfactuals", flush=True)
         report["counterfactuals"] = counterfactuals(
-            run, base, rankings.get(label(wide)), wide
+            run, base, rankings.get(label(wide)), wide, args.include_stepwise_shs
         )
     return run.dataset.samples, report, {key: r.metrics for key, r in rankings.items()}
 
@@ -359,6 +396,7 @@ def interval(ci):
 
 def write_outputs(report, output):
     curve, breakdown, trie, shs, tiers, within, cross = [], [], [], [], [], [], []
+    wide_tiers, interactions, fusion = [], [], []
     for name, run in report["runs"].items():
         if name == "sasrec":
             curve.append(flat_row(name, "full_catalog", run["item_metrics"]))
@@ -399,24 +437,62 @@ def write_outputs(report, output):
                         interval(ci[N20]) if ci else None,
                     ]
                 )
-        tier = cf.get("sidtier", {})
-        for mode, row in tier.get("modes", {}).items():
-            ci = tier["paired_bootstrap"].get(f"{mode}:original")
-            tiers.append(
+        for key, rows in (("sidtier", tiers), ("sidtier_wide", wide_tiers)):
+            tier = cf.get(key, {})
+            for mode, row in tier.get("modes", {}).items():
+                ci = tier["paired_bootstrap"].get(f"{mode}:original")
+                rows.append(
+                    [
+                        name,
+                        tier.get("search", label(BASE)),
+                        mode,
+                        row["c0_nll"],
+                        row["mean_root_rank"],
+                        row["root_hit_rate"],
+                        row[R20],
+                        row[N20],
+                        interval(ci[N20]) if ci else None,
+                    ]
+                )
+        diagnostics = run.get("fusion_diagnostics", {})
+        if "c0_bias_rms" in diagnostics:
+            fusion.append(
                 [
                     name,
-                    mode,
-                    row["c0_nll"],
-                    row["mean_root_rank"],
-                    row["root_hit_rate"],
-                    row[R20],
-                    row[N20],
-                    interval(ci[N20]) if ci else None,
+                    "c0",
+                    report["n"],
+                    diagnostics["c0_bias_gate_mean"],
+                    None,
+                    None,
+                    None,
+                    diagnostics["c0_bias_rms"],
+                    None,
+                    diagnostics["c0_bias_max_abs"],
+                ]
+            )
+        for step, stats in diagnostics.get("layer_average", {}).items():
+            fusion.append(
+                [
+                    name,
+                    step,
+                    stats["active_count"],
+                    stats["gate_mean"],
+                    stats["gate_std"],
+                    stats["rms_hist"],
+                    stats["rms_sim"],
+                    stats["rms_delta"],
+                    stats["cos_hist_sim"],
+                    None,
                 ]
             )
     for pair, comparisons in report["paired_bootstrap"].items():
         for key, ci in comparisons.items():
             cross.append([pair, key, interval(ci[R20]), interval(ci[N20])])
+    for pair, comparisons in report["search_interaction_bootstrap"].items():
+        for ci in comparisons.values():
+            interactions.append(
+                [pair, report["wide_beam"], interval(ci[R20]), interval(ci[N20])]
+            )
 
     pd.DataFrame(curve).to_csv(output / "v4_phase0_search_curve.csv", index=False)
     pd.DataFrame(breakdown).to_csv(
@@ -495,12 +571,41 @@ def write_outputs(report, output):
         ["Run", "Search", "Mode", "R", "N", "Reference", "ΔN"],
         shs,
     )
-    table(
-        "SID-Tier Intervention",
-        ["Run", "Tier", "c0 NLL", "Mean rank", "Root hit", "R", "N", "ΔN vs original"],
-        tiers,
-    )
+    tier_header = [
+        "Run",
+        "Search",
+        "Tier",
+        "c0 NLL",
+        "Mean rank",
+        "Root hit",
+        "R",
+        "N",
+        "ΔN vs original",
+    ]
+    table("SID-Tier Intervention", tier_header, tiers)
+    table("SID-Tier Intervention (Wide)", tier_header, wide_tiers)
     table("Cross-Model CIs", ["Candidate:reference", "Search", "ΔR", "ΔN"], cross)
+    table(
+        "Search Interaction CIs (Wide − 20,20,20)",
+        ["Candidate:reference", "Wide", "ΔΔR", "ΔΔN"],
+        interactions,
+    )
+    table(
+        "Fusion & C0-Bias Diagnostics",
+        [
+            "Run",
+            "Step",
+            "Users",
+            "Gate",
+            "Gate SD",
+            "Hist RMS",
+            "Sim RMS",
+            "Δ RMS",
+            "Cosine",
+            "Max abs bias",
+        ],
+        fusion,
+    )
     (output / "v4_phase0_summary.md").write_text(
         "\n".join(lines) + "\n", encoding="utf-8"
     )
@@ -523,12 +628,24 @@ def main():
         _, per_user["sasrec"] = v3.align_users(
             samples, reference, {key: values for key in searches}
         )
+    interactions = {}
+    base, wide = label(BASE), label(args.wide_beam)
     for pair in args.compare:
         cand, ref = pair.split(":")
         comparisons[pair] = {
             key: paired(values, per_user[ref][key])
             for key, values in per_user[cand].items()
         }
+        if "sasrec" not in (cand, ref) and {base, wide} <= comparisons[pair].keys():
+            a, b = per_user[cand], per_user[ref]
+            interactions[pair] = {
+                f"{wide}_minus_{base}": {
+                    key: paired_bootstrap_ci(
+                        a[wide][key] - a[base][key], b[wide][key] - b[base][key]
+                    )
+                    for key in a[base]
+                }
+            }
     report = {
         "split": args.split,
         "n": len(reference),
@@ -540,6 +657,8 @@ def main():
         "entering / leaving the final top 20 items relative to beam 20,20,20.",
         "runs": runs,
         "paired_bootstrap": comparisons,
+        "wide_beam": wide,
+        "search_interaction_bootstrap": interactions,
     }
     write_outputs(report, ensure_dir(args.out_dir))
     print(

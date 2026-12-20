@@ -1,0 +1,32 @@
+features: {use_sn: false, sidtier_mode: "centered_fixed"}
+model:
+  use_sidtier: true
+  use_shs: true
+  scale_logits: true
+  layer_wise_ce: true
+  aligned_init: true
+  short_encoder_mode: "flat"
+  sidtier_hidden_dim: 256
+  sidtier_dropout: 0.3
+  sidtier_layernorm: true
+  sidtier_c0_bias: false
+  shs_encoder_mode: "item"
+  shs_use_recency_pos: true
+  shs_use_gap: false
+  shs_num_layers: 1
+  shs_bucket_dropout: 0.0
+train:
+  seed: 2025
+  epochs: 60
+  eval_every: 2
+  early_stop_patience: 60
+  batch_size: 256
+  eval_batch_size: 32
+  decoder_chunk_size: 1024
+  lr: 1.0e-4
+  weight_decay: 0.01
+  amp: true
+  expansion_strategy: "joint_posterior"
+  val_beam_widths: [64, 48, 40]
+  val_secondary_beam_widths: [20, 20, 20]
+  deterministic_loader: true

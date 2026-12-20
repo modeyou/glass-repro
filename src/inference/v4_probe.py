@@ -1,6 +1,7 @@
 """Frozen three-layer SID decoding and offline attribution probes."""
 
 import math
+from collections import Counter, defaultdict
 
 import numpy as np
 import torch
@@ -72,7 +73,12 @@ def _start(
     encoded, mask = model.forward_encoder(history_tokens, history_mask, sidtier=sidtier)
     bos = history_tokens.new_full((len(history_tokens), 1), model.vocab.bos_id)
     logits, _, _ = model.forward_decoder(
-        bos, encoded, mask, sim_hidden=None, sim_mask_bool=None
+        bos,
+        encoded,
+        mask,
+        sim_hidden=None,
+        sim_mask_bool=None,
+        sidtier=sidtier,
     )
     allowed = trie.allowed_mask(None, 0, bos.device)
     return encoded, mask, _log_probs(logits[:, -1], allowed)
@@ -183,6 +189,7 @@ def staged_beam_search_generate(
     target_sids: Tensor | None = None,
     decoder_chunk_size: int = 1024,
     all_sim_gaps: Tensor | None = None,
+    shs_step_scope: str = "both",
 ) -> dict:
     if len(beam_widths) != 3 or any(type(k) is not int or k < 1 for k in beam_widths):
         raise ValueError("beam_widths must contain three positive integers")
@@ -190,6 +197,8 @@ def staged_beam_search_generate(
         raise ValueError("trie is required")
     if shs_mode not in ("on", "off", "true_only", "wrong_only"):
         raise ValueError("Invalid shs_mode")
+    if shs_step_scope not in ("both", "c1_only", "c2_only"):
+        raise ValueError("Invalid shs_step_scope")
     if shs_mode in ("true_only", "wrong_only") and target_sids is None:
         raise ValueError("Path-specific SHS requires target_sids")
     if len(trie_alphas) != 2 or not all(map(math.isfinite, trie_alphas)):
@@ -197,9 +206,14 @@ def staged_beam_search_generate(
     batch, device, vocab = len(history_tokens), history_tokens.device, model.vocab
     encoded, mask, step0_lp = _start(model, history_tokens, history_mask, sidtier, trie)
     scores, first = _topk(step0_lp, beam_widths[0])
-    sim, sim_mask = _retrieval(
+    intervention = _retrieval(
         model, first, all_sim_tokens, all_sim_mask, shs_mode, target_sids, all_sim_gaps
     )
+    original = intervention
+    if shs_step_scope != "both" and shs_mode != "on":
+        original = _retrieval(
+            model, first, all_sim_tokens, all_sim_mask, all_sim_gaps=all_sim_gaps
+        )
     roots = torch.arange(first.numel(), device=device)
     ids = torch.stack([torch.full_like(first, vocab.bos_id), first], dim=-1).flatten(
         0, 1
@@ -207,6 +221,9 @@ def staged_beam_search_generate(
     rows = torch.arange(batch, device=device)[:, None]
     result = {}
     for depth in (1, 2):
+        sim, sim_mask = (
+            intervention if shs_step_scope in ("both", f"c{depth}_only") else original
+        )
         width = scores.size(1)
         users = rows.expand(-1, width).reshape(-1)
         logits = _chunked_forward_decoder(
@@ -240,6 +257,111 @@ def staged_beam_search_generate(
     result.update(preds=prefixes, scores=scores)
     if target_sids is not None:
         result["probe"]["step3_kept"] = (prefixes == target_sids[:, None]).all(2).any(1)
+    return result
+
+
+def _fusion_summary(stats):
+    n = stats["active_count"]
+    if not n:
+        return {
+            "active_count": 0,
+            "gate_mean": None,
+            "gate_std": None,
+            "rms_hist": None,
+            "rms_sim": None,
+            "rms_delta": None,
+            "cos_hist_sim": None,
+        }
+    mean = float(stats["gate_sum"]) / n
+    variance = float(stats["gate_sq_sum"]) / n - mean**2
+    return {
+        "active_count": n,
+        "gate_mean": mean,
+        "gate_std": math.sqrt(max(variance, 0.0)),
+        **{
+            f"rms_{key}": math.sqrt(float(stats[f"rms_{key}_sq_sum"]) / n)
+            for key in ("hist", "sim", "delta")
+        },
+        "cos_hist_sim": float(stats["cos_sum"]) / n,
+    }
+
+
+@torch.inference_mode()
+def collect_teacher_forced_fusion_diagnostics(model, loader, device, dtype) -> dict:
+    """Measure retrieval residuals on true paths and root corrections on all users."""
+    if not (model.use_shs or model.sidtier_c0_bias):
+        return {}
+    model.eval()
+    device = torch.device(device)
+    totals = defaultdict(Counter)
+    count = 0
+    bias_sq = gate_sum = 0.0
+    max_abs = torch.zeros((), device=device)
+    with torch.autocast(device.type, dtype=dtype, enabled=dtype is not None):
+        for batch in loader:
+            labels = batch["target_tokens"]
+            count += len(labels)
+            tier = batch["sidtier"].to(device) if model.use_sidtier else None
+            encoded, mask = model.forward_encoder(
+                batch["history_tokens"].to(device),
+                batch["history_mask"].to(device),
+                tier,
+            )
+            sim = sim_mask = None
+            if model.use_shs:
+                # Select the true root before transfer, without materializing all beams.
+                rows = torch.arange(len(labels), device=labels.device)
+                buckets = labels[:, 0] - model.vocab.offsets[0]
+                gaps = (
+                    batch["all_sim_gaps"][rows, buckets].to(device)
+                    if model.shs_use_gap
+                    else None
+                )
+                sim, sim_mask = model.encode_sim_with_mask(
+                    batch["sim_tokens"][rows, buckets].to(device),
+                    batch["sim_mask"][rows, buckets].to(device),
+                    gaps,
+                )
+            stats = []
+            model.forward_decoder(
+                model._shift_right(labels.to(device)),
+                encoded,
+                mask,
+                sim,
+                sim_mask,
+                sidtier=tier,
+                fusion_stats=stats,
+            )
+            for row in stats:
+                key = row.pop("layer"), row.pop("step")
+                totals[key].update(row)
+            if model.sidtier_c0_bias:
+                delta, gate = model._last_c0_bias
+                bias_sq += delta.square().sum(dtype=torch.float64)
+                gate_sum += gate.sum(dtype=torch.float64)
+                max_abs = torch.maximum(max_abs, delta.abs().max())
+    if not count:
+        raise ValueError("Empty evaluation split")
+    result = {}
+    if totals:
+        layers = defaultdict(dict)
+        pooled = defaultdict(Counter)
+        for (layer, step), sums in totals.items():
+            layers[str(layer)][f"c{step}"] = _fusion_summary(sums)
+            pooled[f"c{step}"].update(sums)
+        average = {step: _fusion_summary(sums) for step, sums in pooled.items()}
+        # Each layer observes the same active users. Report users, not user-layer pairs.
+        for row in average.values():
+            row["active_count"] //= len(layers)
+        result.update(per_layer=dict(layers), layer_average=average)
+    if model.sidtier_c0_bias:
+        result.update(
+            c0_bias_rms=math.sqrt(
+                float(bias_sq) / (count * model.vocab.codebook_sizes[0])
+            ),
+            c0_bias_max_abs=float(max_abs),
+            c0_bias_gate_mean=float(gate_sum) / count,
+        )
     return result
 
 

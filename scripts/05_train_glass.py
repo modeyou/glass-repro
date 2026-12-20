@@ -57,7 +57,8 @@ def main() -> None:
     )
     train["device"] = str(device)
     train["num_workers"] = resolve_num_workers(args.num_workers, device)
-    set_seed(train.get("seed", 2025))
+    seed = train.get("seed", 2025)
+    set_seed(seed)
 
     if len(cfg["tokenizer"]["codebook_sizes"]) != 3:
         parser.error("Expected three codebook sizes")
@@ -79,13 +80,17 @@ def main() -> None:
             shuffle=training,
             num_workers=train["num_workers"],
             pin_memory=device.type == "cuda",
+            generator=torch.Generator().manual_seed(seed)
+            if training and train.get("deterministic_loader", False)
+            else None,
         )
     name = args.override.stem if args.override else "glass_full"
     save_dir = args.save_dir or Path(train.get("save_dir", ROOT / "runs" / name))
     train["save_dir"] = str(save_dir)
-    trainer = GlassTrainer(
-        GLASS(trie.vocab, cfg), cfg, trie, mapping, save_dir, device, counts
-    )
+    model = GLASS(trie.vocab, cfg)
+    if model.sidtier_c0_bias:
+        model.set_sidtier_train_mean(datasets["train"].sidtier)
+    trainer = GlassTrainer(model, cfg, trie, mapping, save_dir, device, counts)
     trainer.fit(
         loaders["train"], loaders["val"], loaders.get("test"), skip_test=args.skip_test
     )

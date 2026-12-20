@@ -174,6 +174,7 @@ def build_dataloader(
     shuffle: bool,
     num_workers: int = 0,
     pin_memory: bool = False,
+    generator: torch.Generator | None = None,
 ) -> DataLoader:
     return DataLoader(
         dataset,
@@ -181,5 +182,6 @@ def build_dataloader(
         shuffle=shuffle,
         num_workers=num_workers,
         pin_memory=pin_memory,
+        generator=generator,
         collate_fn=_identity_collate if isinstance(dataset, GlassDataset) else None,
     )

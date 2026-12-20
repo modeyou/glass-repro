@@ -415,9 +415,9 @@ def test_dataset_gap_loading_validation_and_opt_in(frozen, split):
 
 def test_cell12_val_only_cpu_resume_and_force(drive, frozen, monkeypatch):
     cells = load_json(NOTEBOOK)["cells"]
-    assert len(cells) == 12 and cells[11]["id"] == "step-12"
+    assert len(cells) >= 12 and cells[11]["id"] == "step-12"
     # Pin the original bytes through Cell 11's closing brace at 58b96e2.
-    prefix = NOTEBOOK.read_bytes().rsplit(b',\n  {\n   "cell_type":', 1)[0]
+    prefix = NOTEBOOK.read_bytes().split(b',\n  {\n   "cell_type": "code",\n   "id": "step-12"', 1)[0]
     assert (
         hashlib.sha256(prefix).hexdigest()
         == "af91e6f4659df24d6cb5b1295e777db2ff9ab5c733243635857050a0b2331ff3"

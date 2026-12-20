@@ -3,7 +3,9 @@
 import json
 import os
 import time
+from collections import defaultdict
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +13,7 @@ import torch
 import yaml
 from torch.utils.data import DataLoader
 
-from src.eval.diagnostics import collect_beams
+from src.eval.diagnostics import beam_inputs, collect_beams
 from src.eval.metrics import (
     EXPANSION_STRATEGIES,
     compute_item_metrics,
@@ -19,8 +21,22 @@ from src.eval.metrics import (
     expand_sids_to_items,
 )
 from src.inference.trie import SIDTrie
+from src.inference.v4_probe import staged_beam_search_generate
 from src.models.glass import GLASS
 from src.utils.io import ensure_dir, save_json
+
+
+def _beam_widths(train, key):
+    widths = train.get(key)
+    if widths is None:
+        return None
+    if (
+        not isinstance(widths, (list, tuple))
+        or len(widths) != 3
+        or any(type(w) is not int or w < 1 for w in widths)
+    ):
+        raise ValueError(f"{key} must contain three positive integers")
+    return tuple(widths)
 
 
 class GlassTrainer:
@@ -36,6 +52,15 @@ class GlassTrainer:
     ):
         self.cfg = cfg
         self.train_cfg = cfg["train"]
+        self.val_beam_widths = _beam_widths(self.train_cfg, "val_beam_widths")
+        self.val_secondary_beam_widths = _beam_widths(
+            self.train_cfg, "val_secondary_beam_widths"
+        )
+        if self.val_secondary_beam_widths and not self.val_beam_widths:
+            raise ValueError("val_secondary_beam_widths requires val_beam_widths")
+        self.decoder_chunk_size = self.train_cfg.get("decoder_chunk_size", 1024)
+        if type(self.decoder_chunk_size) is not int or self.decoder_chunk_size < 1:
+            raise ValueError("decoder_chunk_size must be a positive integer")
         self.item_counts = item_counts
         self.expansion_strategy = self.train_cfg.get("expansion_strategy", "bucket_all")
         if self.expansion_strategy not in EXPANSION_STRATEGIES:
@@ -73,7 +98,10 @@ class GlassTrainer:
 
     def train_epoch(self, loader: DataLoader) -> dict:
         self.model.train()
-        totals = torch.zeros(5, device=self.device)
+        names = ("train_loss", "acc_0", "acc_1", "acc_2", "avg_gate")
+        if self.model.sidtier_c0_bias:
+            names += ("c0_bias_rms", "c0_bias_gate")
+        totals = torch.zeros(len(names), device=self.device)
         valid_counts = torch.zeros(3, device=self.device)
         count = 0
         for batch in loader:
@@ -106,25 +134,65 @@ class GlassTrainer:
                 predicted = logits.argmax(-1)
             valid_counts += labels.ne(-100).sum(0)
             totals[1:4] += predicted.eq(labels).sum(0)
-            totals[4] += output["avg_gate"].detach() * len(labels)
+            for i, key in enumerate(names[4:], start=4):
+                totals[i] += output[key].detach() * len(labels)
         if not count:
             raise ValueError("Empty training split")
         if not torch.isfinite(totals).all():
             raise FloatingPointError("Non-finite training statistics")
-        names = ("train_loss", "acc_0", "acc_1", "acc_2", "avg_gate")
         totals[1:4] /= valid_counts.clamp_min(1)
         totals[0] /= count
-        totals[4] /= count
+        totals[4:] /= count
         return dict(zip(names, totals.tolist()))
+
+    @torch.inference_mode()
+    def evaluate_staged(self, loader, beam_widths, expansion_strategy=None) -> dict:
+        data = defaultdict(list)
+        summary = {
+            "c0_nll": "c0_nll",
+            "mean_root_rank": "root_rank",
+            "root_hit_rate": "root_hit",
+        }
+        with torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.amp):
+            for batch in loader:
+                result = staged_beam_search_generate(
+                    self.model,
+                    **beam_inputs(self.model, batch, self.device),
+                    beam_widths=beam_widths,
+                    trie=self.trie,
+                    target_sids=batch["target_tokens"].to(self.device),
+                    decoder_chunk_size=self.decoder_chunk_size,
+                )
+                for key in ("preds", "scores"):
+                    data[key].append(result[key].cpu().numpy())
+                for key, field in summary.items():
+                    data[key].append(result["probe"][field].cpu().numpy())
+                data["targets"].append(batch["target_tokens"].cpu().numpy())
+                data["items"].append(batch["target_item_idx"].cpu().numpy())
+        if not data:
+            raise ValueError("Empty evaluation split")
+        arrays = {key: np.concatenate(values) for key, values in data.items()}
+        if not np.isfinite(arrays["scores"][:, 0]).all():
+            raise FloatingPointError("No finite beam for at least one sample")
+        metrics = self._metrics(
+            arrays["preds"],
+            arrays["scores"],
+            arrays["targets"],
+            arrays["items"],
+            expansion_strategy,
+        )
+        metrics.update(
+            {key: float(arrays[key].mean(dtype=np.float64)) for key in summary}
+        )
+        return metrics
 
     def evaluate(
         self, loader: DataLoader, expansion_strategy: str | None = None
     ) -> dict:
-        strategy = (
-            self.expansion_strategy
-            if expansion_strategy is None
-            else expansion_strategy
-        )
+        if self.val_beam_widths is not None:
+            return self.evaluate_staged(
+                loader, self.val_beam_widths, expansion_strategy
+            )
         preds, scores, targets, items, _ = collect_beams(
             self.model,
             loader,
@@ -132,6 +200,14 @@ class GlassTrainer:
             self.cfg,
             self.device,
             self.train_cfg.get("beam_size", 20),
+        )
+        return self._metrics(preds, scores, targets, items, expansion_strategy)
+
+    def _metrics(self, preds, scores, targets, items, expansion_strategy):
+        strategy = (
+            self.expansion_strategy
+            if expansion_strategy is None
+            else expansion_strategy
         )
         metrics = compute_sid_metrics(
             preds, targets, valid_sids=self.trie.valid_triplets
@@ -166,6 +242,11 @@ class GlassTrainer:
             val_loader,
             test_loader,
             skip_test=skip_test,
+            evaluate_secondary=partial(
+                self.evaluate_staged, beam_widths=self.val_secondary_beam_widths
+            )
+            if self.val_secondary_beam_widths
+            else None,
         )
 
 
@@ -189,6 +270,7 @@ def fit_model(
     val_loader,
     test_loader=None,
     skip_test: bool = False,
+    evaluate_secondary=None,
 ) -> dict:
     """Share checkpoint selection, timing and output formats across model families."""
     if not skip_test and test_loader is None:
@@ -204,6 +286,9 @@ def fit_model(
     checkpoint = save_dir / "best_model.pth"
     best_score = None
     best_epoch = 0
+    staged = train.get("val_beam_widths") is not None
+    best_narrow_score = None
+    best_narrow_epoch = 0
     with (save_dir / "train_history.jsonl").open("w", encoding="utf-8") as history:
         for epoch in range(1, epochs + 1):
             start = time.perf_counter()
@@ -214,13 +299,23 @@ def fit_model(
             if validate:
                 start = time.perf_counter()
                 val = evaluate(val_loader)
-                record["val_sec"] = time.perf_counter() - start
                 record["val"] = val
-                # Only SID models have a secondary score to break item NDCG ties.
-                score = (val["item_NDCG@20"], val.get("sid_NDCG@20", 0.0))
+                if evaluate_secondary is not None:
+                    narrow = evaluate_secondary(val_loader)
+                    record["val_narrow"] = narrow
+                record["val_sec"] = time.perf_counter() - start
+                score = (
+                    val["item_NDCG@20"],
+                    val["item_Recall@20"] if staged else val.get("sid_NDCG@20", 0.0),
+                )
                 if best_score is None or score > best_score:
                     best_score, best_epoch = score, epoch
                     torch.save(model.state_dict(), checkpoint)
+                if evaluate_secondary is not None:
+                    narrow_score = (narrow["item_NDCG@20"], narrow["item_Recall@20"])
+                    if best_narrow_score is None or narrow_score > best_narrow_score:
+                        best_narrow_score, best_narrow_epoch = narrow_score, epoch
+                        torch.save(model.state_dict(), save_dir / "best_narrow.pth")
             record["timestamp"] = datetime.now(UTC).isoformat()
             record["elapsed_sec"] = time.perf_counter() - fit_start
             line = json.dumps(record, allow_nan=False)
@@ -234,7 +329,16 @@ def fit_model(
         torch.load(checkpoint, map_location=device, weights_only=True)
     )
     test_start = time.perf_counter()
-    metrics = evaluate(val_loader if skip_test else test_loader)
+    final_loader = val_loader if skip_test else test_loader
+    metrics = evaluate(final_loader)
+    if evaluate_secondary is not None:
+        # Report both searches on the same primary checkpoint.
+        narrow_metrics = evaluate_secondary(final_loader)
+        save_json(
+            narrow_metrics,
+            save_dir
+            / ("val_narrow_metrics.json" if skip_test else "test_narrow_metrics.json"),
+        )
     test_eval_sec = 0.0 if skip_test else time.perf_counter() - test_start
     meta = {
         "started_at": started_at,
@@ -257,6 +361,18 @@ def fit_model(
             p.numel() for p in model.parameters() if p.requires_grad
         ),
     }
+    if staged:
+        meta.update(
+            val_beam_widths=train["val_beam_widths"],
+            best_val_item_recall20=float(best_score[1]),
+        )
+    if evaluate_secondary is not None:
+        meta.update(
+            val_secondary_beam_widths=train.get("val_secondary_beam_widths"),
+            best_narrow_epoch=best_narrow_epoch,
+            best_narrow_val_item_ndcg20=float(best_narrow_score[0]),
+            best_narrow_val_item_recall20=float(best_narrow_score[1]),
+        )
     with (save_dir / "config_resolved.yaml").open("w", encoding="utf-8") as stream:
         yaml.safe_dump(cfg, stream, sort_keys=False, allow_unicode=True)
     if skip_test:

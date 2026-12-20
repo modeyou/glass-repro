@@ -134,6 +134,7 @@ class DualAwareT5Block(nn.Module):
         use_shs: bool = True,
         gate_input: str = "paper",
         gate_mode: str = "adaptive",
+        shs_init_seed: int | None = None,
     ):
         super().__init__()
         if gate_input not in ("paper", "author") or gate_mode not in (
@@ -146,6 +147,12 @@ class DualAwareT5Block(nn.Module):
         self.gate_input = gate_input
         self.gate_mode = gate_mode
         args = (d_model, num_heads, d_kv, dropout_rate)
+
+        def init_shs():
+            self.cross_attn_sim = T5Attention(*args)
+            if gate_mode == "adaptive":
+                self.gate = nn.Linear(2 * d_model, d_model)
+
         self.layer_norm1 = T5LayerNorm(d_model)
         self.self_attn = T5Attention(
             *args, has_relative_bias, bidirectional=not is_decoder
@@ -154,10 +161,8 @@ class DualAwareT5Block(nn.Module):
         if is_decoder:
             self.layer_norm2 = T5LayerNorm(d_model)
             self.cross_attn_hist = T5Attention(*args)
-            if use_shs:
-                self.cross_attn_sim = T5Attention(*args)
-                if gate_mode == "adaptive":
-                    self.gate = nn.Linear(2 * d_model, d_model)
+            if use_shs and shs_init_seed is None:
+                init_shs()  # Preserve the legacy draw order before the FFN.
             self.dropout2 = nn.Dropout(dropout_rate)
         self.layer_norm3 = T5LayerNorm(d_model)
         self.ffn = nn.Sequential(
@@ -167,6 +172,10 @@ class DualAwareT5Block(nn.Module):
             nn.Linear(d_ff, d_model, bias=False),
         )
         self.dropout3 = nn.Dropout(dropout_rate)
+        if is_decoder and use_shs and shs_init_seed is not None:
+            with torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(shs_init_seed)
+                init_shs()
 
     def forward(
         self,
@@ -178,6 +187,7 @@ class DualAwareT5Block(nn.Module):
         encoder_hidden_states_sim: Tensor | None = None,
         encoder_mask_sim: Tensor | None = None,
         mask_step0: bool = True,
+        fusion_stats: list[dict] | None = None,
     ) -> tuple[Tensor, Tensor | None, Tensor | None]:
         out, position_bias = self.self_attn(
             self.layer_norm1(hidden_states),
@@ -201,7 +211,11 @@ class DualAwareT5Block(nn.Module):
                 if mask_step0:
                     step_mask[:, 0, :] = 0
                 if encoder_mask_sim is not None:
-                    has_sim = encoder_mask_sim.bool().any(-1).to(hidden_states.dtype)[:, None, None]
+                    has_sim = (
+                        encoder_mask_sim.bool()
+                        .any(-1)
+                        .to(hidden_states.dtype)[:, None, None]
+                    )
                 else:
                     has_sim = hidden_states.new_ones(batch, 1, 1)
                 active_mask = step_mask * has_sim
@@ -212,6 +226,37 @@ class DualAwareT5Block(nn.Module):
                     first = hist if self.gate_input == "paper" else normed
                     gate = self.gate(torch.cat([first, masked_sim], dim=-1)).sigmoid()
                 final_gate = gate * active_mask
+                if fusion_stats is not None:
+                    for step in range(1, length):
+                        active = active_mask[:, step, 0] > 0
+                        h, m, g = (
+                            x.detach()[active, step].float()
+                            for x in (hist, masked_sim, final_gate)
+                        )
+                        delta = g * (m - h)
+                        # Sum per-user channel moments, including empty batches.
+                        fusion_stats.append(
+                            {
+                                "step": step,
+                                "active_count": len(g),
+                                "gate_sum": g.mean(-1).sum(dtype=torch.float64),
+                                "gate_sq_sum": g.square()
+                                .mean(-1)
+                                .sum(dtype=torch.float64),
+                                "rms_hist_sq_sum": h.square()
+                                .mean(-1)
+                                .sum(dtype=torch.float64),
+                                "rms_sim_sq_sum": m.square()
+                                .mean(-1)
+                                .sum(dtype=torch.float64),
+                                "rms_delta_sq_sum": delta.square()
+                                .mean(-1)
+                                .sum(dtype=torch.float64),
+                                "cos_sum": nn.functional.cosine_similarity(h, m).sum(
+                                    dtype=torch.float64
+                                ),
+                            }
+                        )
                 fused = (1 - final_gate) * hist + final_gate * masked_sim
                 per_sample_gate = (
                     final_gate[:, 1:].mean(dim=(1, 2))
