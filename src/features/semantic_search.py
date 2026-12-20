@@ -1,5 +1,7 @@
 """Semantic history search with optional sparse-bucket neighbor augmentation."""
 
+import math
+
 import numpy as np
 import pandas as pd
 
@@ -33,7 +35,8 @@ def build_shs_features(
     max_retrieval_len: int = 30,
     use_sn: bool = False,
     sn_threshold: int = 10,
-) -> tuple[dict[str, np.ndarray], dict]:
+    return_gaps: bool = False,
+) -> tuple[dict[str, np.ndarray], dict] | tuple[dict[str, np.ndarray], dict, dict[str, np.ndarray]]:
     if num_k0 < 1 or max_retrieval_len < 1 or sn_threshold < 0:
         raise ValueError("Invalid codebook size, retrieval length or SN threshold")
     num_items = len(item_to_sid_raw)
@@ -60,6 +63,11 @@ def build_shs_features(
         )
         for split, frame in samples_by_split.items()
     }
+    if return_gaps:
+        gaps = {
+            split: np.zeros((*tokens.shape[:-1], max_retrieval_len), dtype=np.uint8)
+            for split, tokens in result.items()
+        }
     target_codes = np.empty(0, dtype=item_c0.dtype)
     if "train" in samples_by_split and len(samples_by_split["train"]):
         targets = samples_by_split["train"]["target_item_idx"].to_numpy()
@@ -105,9 +113,17 @@ def build_shs_features(
                 stats["empty"] += not events
                 stats["triggers"] += triggered
                 if events:
-                    dest = result[split][row] if train else result[split][row, code]
+                    index = row if train else (row, code)
                     items = [item for _, item in events]
-                    dest[-3 * len(items) :] = item_to_sid_tok[items].ravel()
+                    result[split][index][-3 * len(items) :] = item_to_sid_tok[items].ravel()
+                    if return_gaps:
+                        # Count all intervening events, including those outside this bucket.
+                        last = end + short_seq_len - 1
+                        dest = gaps[split][index]
+                        for slot, (pos, _) in enumerate(events, start=-len(events)):
+                            gap = last - pos
+                            assert gap >= 0
+                            dest[slot] = min(15, math.floor(math.log2(1 + gap))) + 1
 
     report = {}
     for group, stats in totals.items():
@@ -115,4 +131,6 @@ def build_shs_features(
         report[f"{group}_avg_ret_len"] = stats["length"] / denominator
         report[f"{group}_empty_rate"] = stats["empty"] / denominator
         report[f"{group}_sn_trigger_rate"] = stats["triggers"] / denominator
+    if return_gaps:
+        return result, report, gaps
     return result, report

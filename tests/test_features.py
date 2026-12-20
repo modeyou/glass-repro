@@ -199,6 +199,9 @@ def test_cli_04_build_features(artifacts: Path) -> None:
         "train_sim_tokens": ((2, 9), np.int16),
         "val_all_sim_tokens": ((2, 3, 9), np.int16),
         "test_all_sim_tokens": ((2, 3, 9), np.int16),
+        "train_sim_gaps": ((2, 3), np.uint8),
+        "val_all_sim_gaps": ((2, 3, 3), np.uint8),
+        "test_all_sim_gaps": ((2, 3, 3), np.uint8),
         **{f"{split}_sidtier": ((2, 12), np.float32) for split in ("train", "val", "test")},
     }
     assert {p.name for p in output.iterdir()} == {f"{name}.npy" for name in schema} | {

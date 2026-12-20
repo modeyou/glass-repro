@@ -23,7 +23,10 @@ class GlassDataset(Dataset):
         preload: bool = True,
         include_sidtier: bool = True,
         include_sim: bool = True,
+        include_sim_gaps: bool = False,
     ) -> None:
+        if include_sim_gaps and not include_sim:
+            raise ValueError("include_sim_gaps requires include_sim=True")
         if split not in ("train", "val", "test"):
             raise ValueError(f"Unknown split: {split}")
         if short_seq_len < 0:
@@ -44,13 +47,9 @@ class GlassDataset(Dataset):
             if include_sidtier
             else None
         )
-        filename = (
-            "train_sim_tokens.npy"
-            if split == "train"
-            else f"{split}_all_sim_tokens.npy"
-        )
+        prefix = "train_sim" if split == "train" else f"{split}_all_sim"
         self.sim_tokens = (
-            np.load(Path(stage3_dir) / filename, mmap_mode=mode)
+            np.load(Path(stage3_dir) / f"{prefix}_tokens.npy", mmap_mode=mode)
             if include_sim
             else None
         )
@@ -70,6 +69,19 @@ class GlassDataset(Dataset):
             )
         ):
             raise ValueError(f"Inconsistent SID or feature shapes for {split}")
+        self.sim_gaps = None
+        self.gap_key = "sim_gaps" if split == "train" else "all_sim_gaps"
+        if include_sim_gaps:
+            gaps = np.load(Path(stage3_dir) / f"{prefix}_gaps.npy", mmap_mode=mode)
+            shape = (*self.sim_tokens.shape[:-1], self.sim_tokens.shape[-1] // 3)
+            if gaps.shape != shape or gaps.dtype.kind not in "iu":
+                raise ValueError(f"Expected integer SHS gaps of shape {shape} for {split}")
+            triplets = self.sim_tokens.reshape(*shape, 3)
+            if np.any((gaps < 0) | (gaps > 16)) or np.any(
+                (triplets != 0) != (gaps[..., None] != 0)
+            ):
+                raise ValueError(f"Invalid or misaligned SHS gaps for {split}")
+            self.sim_gaps = gaps
         self._ram = self._preload() if preload else None
 
     def _preload(self) -> dict[str, Tensor]:
@@ -97,7 +109,9 @@ class GlassDataset(Dataset):
             rows["sidtier"] = self.sidtier
         if self.sim_tokens is not None:
             rows["sim_tokens"] = self.sim_tokens
-        dtypes = {"target_item_idx": np.int64, "sidtier": np.float32}
+        if self.sim_gaps is not None:
+            rows[self.gap_key] = self.sim_gaps
+        dtypes = {"target_item_idx": np.int64, "sidtier": np.float32, self.gap_key: np.uint8}
         return {
             key: torch.from_numpy(
                 np.array(value, dtype=dtypes.get(key, np.int16), order="C", copy=True)
@@ -108,9 +122,10 @@ class GlassDataset(Dataset):
     def __len__(self) -> int:
         return len(self.samples)
 
-    @staticmethod
-    def _format(rows: dict[str, Tensor]) -> dict[str, Tensor]:
+    def _format(self, rows: dict[str, Tensor]) -> dict[str, Tensor]:
         rows["target_tokens"] = rows["target_tokens"].long()
+        if self.gap_key in rows:
+            rows[self.gap_key] = rows[self.gap_key].long()
         for name in ("history", "sim"):
             key = f"{name}_tokens"
             if key in rows:
@@ -144,6 +159,8 @@ class GlassDataset(Dataset):
             rows["sidtier"] = torch.tensor(self.sidtier[idx], dtype=torch.float32)
         if self.sim_tokens is not None:
             rows["sim_tokens"] = torch.tensor(self.sim_tokens[idx], dtype=torch.long)
+        if self.sim_gaps is not None:
+            rows[self.gap_key] = torch.tensor(self.sim_gaps[idx], dtype=torch.long)
         return self._format(rows)
 
 

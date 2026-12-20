@@ -260,14 +260,14 @@ class FrozenRun:
         }
 
 
-def counterfactuals(run, base, wide):
+def counterfactuals(run, base, wide, wide_widths):
     trie = {"1.0,1.0": base.summary}
     for alpha in ((0.0, 1.0), (1.0, 0.0), (0.0, 0.0), (0.5, 0.5)):
         trie[label(alpha)] = run.evaluate(alphas=alpha).summary
     results = {"trie": trie}
     if run.model.use_shs:
         shs = {}
-        for widths, original in ((BASE, base), (WIDE, wide)):
+        for widths, original in ((BASE, base), (wide_widths, wide)):
             modes = {"on": original or run.evaluate(widths)}
             for mode in ("off", "true_only", "wrong_only"):
                 modes[mode] = run.evaluate(widths, mode=mode)
@@ -308,13 +308,16 @@ def evaluate_run(name, root, folder, args):
     run = FrozenRun(root, folder, args)
     curve, breakdown, comparisons = {}, {}, {}
     rankings = {}
+    # For a two-point sweep, reuse its second beam for both CIs and interventions.
+    alternatives = list(dict.fromkeys(w for w in args.beam_grid if w != BASE))
+    wide = alternatives[0] if len(alternatives) == 1 else WIDE
     # The baseline is also needed for custom grids and the paired comparisons.
-    for widths in dict.fromkeys([BASE, *args.beam_grid]):
+    for widths in [BASE, *alternatives]:
         key = label(widths)
         print(f"{name} · beam {key}", flush=True)
         result = run.evaluate(widths)
         curve[key], breakdown[key] = result.summary, result.breakdown
-        if widths in (BASE, WIDE):
+        if widths in (BASE, wide):
             rankings[key] = result
     if not args.skip_exact:
         print(f"{name} · {EXACT}", flush=True)
@@ -337,7 +340,7 @@ def evaluate_run(name, root, folder, args):
     if not args.skip_counterfactuals:
         print(f"{name} · counterfactuals", flush=True)
         report["counterfactuals"] = counterfactuals(
-            run, base, rankings.get(label(WIDE))
+            run, base, rankings.get(label(wide)), wide
         )
     return run.dataset.samples, report, {key: r.metrics for key, r in rankings.items()}
 

@@ -91,7 +91,7 @@ def main() -> None:
         store, samples, emb, prototypes, short_len, options["sidtier_bins"],
         sidtier_mode=mode, item_c0=raw[:, 0],
     )
-    buckets, stats = build_shs_features(
+    buckets, stats, gaps = build_shs_features(
         store,
         samples,
         raw,
@@ -102,6 +102,7 @@ def main() -> None:
         max_retrieval_len=options.get("max_retrieval_len", 30),
         use_sn=use_sn,
         sn_threshold=options.get("sn_threshold", 10),
+        return_gaps=True,
     )
     stats["sidtier_mode"] = mode
     if "train" in tiers:
@@ -114,8 +115,9 @@ def main() -> None:
     np.save(output / "neighbor_table.npy", neighbors)
     for split in samples:
         np.save(output / f"{split}_sidtier.npy", tiers[split])
-        name = "train_sim_tokens.npy" if split == "train" else f"{split}_all_sim_tokens.npy"
-        np.save(output / name, buckets[split])
+        prefix = "train_sim" if split == "train" else f"{split}_all_sim"
+        np.save(output / f"{prefix}_tokens.npy", buckets[split])
+        np.save(output / f"{prefix}_gaps.npy", gaps[split])
     stats_file = "feature_stats.json" if "train" in tiers else "eval_feature_stats.json"
     save_json(stats, output / stats_file)
     print(f"Stage 3 features saved to {output}")

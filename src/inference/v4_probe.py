@@ -7,7 +7,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from src.inference.beam_search import _log_probs, _topk
+from src.inference.beam_search import _log_probs, _select_shs, _topk
 from src.inference.trie import SIDTrie
 from src.models.glass import GLASS
 from src.tokenizer.vocab import SIDVocab
@@ -85,25 +85,28 @@ def _retrieval(
     mask: Tensor | None,
     mode: str = "on",
     targets: Tensor | None = None,
+    all_sim_gaps: Tensor | None = None,
 ) -> tuple[Tensor | None, Tensor | None]:
     if not model.use_shs or tokens is None:
         return None, None
     if tokens.size(1) != model.vocab.codebook_sizes[0]:
         raise ValueError("SHS bucket count differs from the first codebook size")
     bucket = first - model.vocab.offsets[0]
-    index = bucket.unsqueeze(-1).expand(-1, -1, tokens.size(2))
-    selected = tokens.gather(1, index)
-    legal = (
-        selected.ne(model.vocab.pad_id)
-        if mask is None
-        else mask.gather(1, index).bool()
-    )
+    selected, legal, selected_gaps = _select_shs(bucket, tokens, mask, all_sim_gaps)
+    if legal is None:
+        legal = selected.ne(model.vocab.pad_id)
     if mode == "off":
         legal.zero_()
     elif mode in ("true_only", "wrong_only"):
         match = first == targets[:, :1]
         legal &= (match if mode == "true_only" else ~match).unsqueeze(-1)
-    return model.encode_sim(selected.flatten(0, 1)), legal.flatten(0, 1)
+    hidden, sim_mask = model.encode_sim_with_mask(
+        selected.flatten(0, 1), legal.flatten(0, 1), selected_gaps
+    )
+    if mode != "on":
+        # A flat projection can have nonzero bias even when the bucket is disabled.
+        hidden = hidden * sim_mask.any(-1)[:, None, None]
+    return hidden, sim_mask
 
 
 def _step2_probe(
@@ -179,6 +182,7 @@ def staged_beam_search_generate(
     shs_mode: str = "on",
     target_sids: Tensor | None = None,
     decoder_chunk_size: int = 1024,
+    all_sim_gaps: Tensor | None = None,
 ) -> dict:
     if len(beam_widths) != 3 or any(type(k) is not int or k < 1 for k in beam_widths):
         raise ValueError("beam_widths must contain three positive integers")
@@ -194,7 +198,7 @@ def staged_beam_search_generate(
     encoded, mask, step0_lp = _start(model, history_tokens, history_mask, sidtier, trie)
     scores, first = _topk(step0_lp, beam_widths[0])
     sim, sim_mask = _retrieval(
-        model, first, all_sim_tokens, all_sim_mask, shs_mode, target_sids
+        model, first, all_sim_tokens, all_sim_mask, shs_mode, target_sids, all_sim_gaps
     )
     roots = torch.arange(first.numel(), device=device)
     ids = torch.stack([torch.full_like(first, vocab.bos_id), first], dim=-1).flatten(
@@ -275,6 +279,7 @@ def exact_full_catalog_rank(
     max_k: int = 20,
     expand_chunk_per_user: int = 64,
     decoder_chunk_size: int = 1024,
+    all_sim_gaps: Tensor | None = None,
 ) -> dict:
     """Rank distinct items exactly. Both remaining log factors are nonpositive."""
     if trie is None or sid_to_items is None or item_counts is None:
@@ -287,7 +292,9 @@ def exact_full_catalog_rank(
     legal_roots = trie.root_mask.nonzero().flatten().to(device)
     width = len(legal_roots)
     first = legal_roots.expand(batch, -1)
-    sim, sim_mask = _retrieval(model, first, all_sim_tokens, all_sim_mask)
+    sim, sim_mask = _retrieval(
+        model, first, all_sim_tokens, all_sim_mask, all_sim_gaps=all_sim_gaps
+    )
     roots = torch.arange(batch * width, device=device)
     bos = model.vocab.bos_id
     ids = torch.stack([torch.full_like(roots, bos), first.flatten()], dim=1)

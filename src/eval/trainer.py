@@ -67,6 +67,8 @@ class GlassTrainer:
             keys.append("sidtier")
         if self.model.use_shs:
             keys.extend(["sim_tokens", "sim_mask"])
+            if self.model.shs_use_gap:
+                keys.append("sim_gaps")
         return {key: batch[key].to(self.device, non_blocking=True) for key in keys}
 
     def train_epoch(self, loader: DataLoader) -> dict:

@@ -45,6 +45,7 @@ def load_sid_datasets(cfg, splits):
             root / "stage1", stage2, stage3, split, cfg["data"]["short_seq_len"],
             include_sidtier=model.get("use_sidtier", True),
             include_sim=model.get("use_shs", True),
+            include_sim_gaps=bool(model.get("use_shs", True) and model.get("shs_use_gap", False)),
         )
         for split in splits
     }
@@ -127,6 +128,8 @@ def beam_inputs(model, batch, device) -> dict:
         "all_sim_mask": batch["sim_mask"] if model.use_shs else None,
         "sidtier": batch["sidtier"] if model.use_sidtier else None,
     }
+    if model.use_shs and model.shs_use_gap:
+        inputs["all_sim_gaps"] = batch["all_sim_gaps"]
     return {
         k: v.to(device, non_blocking=True) if v is not None else None
         for k, v in inputs.items()

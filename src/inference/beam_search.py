@@ -25,6 +25,22 @@ def _topk(scores: Tensor, width: int) -> tuple[Tensor, Tensor]:
     return values, indices
 
 
+def _select_shs(
+    bucket: Tensor, tokens: Tensor, mask: Tensor | None, gaps: Tensor | None
+) -> tuple[Tensor, Tensor | None, Tensor | None]:
+    """Select token and item features using the same beam-to-root mapping."""
+    index = bucket.unsqueeze(-1).expand(-1, -1, tokens.size(-1))
+    selected = tokens.gather(1, index)
+    raw_mask = mask.gather(1, index).bool() if mask is not None else None
+    selected_gaps = None
+    if gaps is not None:
+        if gaps.shape != (*tokens.shape[:2], tokens.size(-1) // 3):
+            raise ValueError("Expected all_sim_gaps of shape (batch, buckets, L)")
+        gap_index = bucket.unsqueeze(-1).expand(-1, -1, gaps.size(-1))
+        selected_gaps = gaps.gather(1, gap_index).flatten(0, 1)
+    return selected, raw_mask, selected_gaps
+
+
 @torch.no_grad()
 def beam_search_generate(
     model: GLASS,
@@ -37,6 +53,7 @@ def beam_search_generate(
     constraint_mode: str = "trie",
     trie: SIDTrie | None = None,
     return_diagnostics: bool = False,
+    all_sim_gaps: Tensor | None = None,
 ) -> dict:
     if beam_size < 1:
         raise ValueError("beam_size must be positive")
@@ -56,18 +73,21 @@ def beam_search_generate(
 
     sim_hidden = sim_mask = lengths = None
     if model.use_shs and all_sim_tokens is not None:
-        _, buckets, flat_len = all_sim_tokens.shape
+        buckets = all_sim_tokens.size(1)
         if buckets != vocab.codebook_sizes[0]:
             raise ValueError("SHS bucket count differs from the first codebook size")
         bucket = (first - vocab.offsets[0]).clamp(0, buckets - 1)
-        index = bucket.unsqueeze(-1).expand(batch, width, flat_len)
-        selected = torch.gather(all_sim_tokens, 1, index).flatten(0, 1)
-        if all_sim_mask is None:
-            sim_mask = selected.ne(vocab.pad_id)
-        else:
-            sim_mask = torch.gather(all_sim_mask, 1, index).flatten(0, 1).bool()
-        sim_hidden = model.encode_sim(selected)
-        lengths = sim_mask.sum(dim=-1) // 3
+        selected, raw_mask, selected_gaps = _select_shs(
+            bucket, all_sim_tokens, all_sim_mask, all_sim_gaps
+        )
+        sim_hidden, sim_mask = model.encode_sim_with_mask(
+            selected.flatten(0, 1),
+            raw_mask.flatten(0, 1) if raw_mask is not None else None,
+            selected_gaps,
+        )
+        lengths = sim_mask.sum(dim=-1)
+        if model.shs_encoder_mode == "flat":
+            lengths = lengths // 3
 
     encoded = encoded.repeat_interleave(width, dim=0)
     mask = mask.repeat_interleave(width, dim=0)
