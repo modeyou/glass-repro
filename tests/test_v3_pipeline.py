@@ -590,7 +590,7 @@ def test_cell10_cpu_end_to_end_and_resume(source, work_dir, monkeypatch):
         "num_layers": 1,
     }
     save_model(work_dir / "runs/sasrec", {**cfg, "model": params}, SASRec(**params))
-    cell = load_json(ROOT / "notebooks/run_colab.ipynb")["cells"][-1]
+    cell = load_json(ROOT / "notebooks/run_colab.ipynb")["cells"][9]
     assert cell["id"] == "step-10"
     program = work_dir / "step10.py"
     program.write_text("".join(cell["source"]), encoding="utf-8")

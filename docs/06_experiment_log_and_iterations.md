@@ -29,7 +29,7 @@
 ## 1. Stage 1：数据协议对齐与防泄漏设计
 
 ### 1.1 精确对齐论文 Table 1
-通过 `01_prepare_data.py` 扫描不同 `min_user_seq_len` 阈值，确认 `watch_ratio >= 1.0` 且 `min_user_seq_len = 500` 时与论文 Table 1 逐项精确吻合：
+通过 `01_prepare_data.py` 扫描不同 `min_user_seq_len` 阈值，确认 `watch_ratio > 1.0` 且 `min_user_seq_len = 500` 时与论文 Table 1 逐项精确吻合：
 
 | 指标 | 论文 Table 1 | 我们的 Stage 1 |
 |---|---:|---:|
