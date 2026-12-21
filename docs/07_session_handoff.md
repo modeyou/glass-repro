@@ -16,9 +16,9 @@
   .\.venv\Scripts\python.exe -m pytest -v tests/
   uvx ruff check src scripts tests
   ```
-- **当前最新代码与实验状态**：
-  - `main` 分支包含 v1、v2 Phase 1（`d48ec6f`）和 **v3 Stages A–E**（`13059f2`）完整实现，**128/128 单元测试通过**，`ruff` 零错误。
-  - **Colab Cell 10（v3 Stages A–E）已全部跑完**（耗时 ~71 分钟），核心报告与三张诊断图已同步归档至本地 `reports/v3/` 并完整回填至 `docs/06_experiment_log_and_iterations.md`。
+- **当前最新代码与实验状态（KuaiRec 已正式收尾）**：
+  - `main` 分支包含 v1、v2、v3 及 **v4（Phase 0 → Phase 1 → Phase 2 → `seed=2026` 复核 + 锁定 10 模型统一 `test` 终测）** 完整实现，**205/205 单元测试通过**，`ruff` 零错误。
+  - **Colab Cell 1–14 全部跑完并归档**：全部核心报告已同步至 `reports/v3/`、`reports/v4/{phase0_probe,phase1,phase2,phase2_s2026_val_probe,final_test}/`，并完整回填至 `docs/06_experiment_log_and_iterations.md` 与 `README.md`。
 
 ---
 
@@ -37,6 +37,7 @@
 | `runs_v2` | `1CiTqWfH9WpgxlxzDZ17YINSo_G8wxj4g` | v2 Phase 1 全部 7 组因果消融结果 + `v1_bottleneck_report.json` + `summary.csv` | **严禁改动** |
 | `artifacts_v3` | `1_71VdNx-sw8AJrhy5ZdI0--uK-1RdyYa` | v3 `b1_centered_text` 与 `b2_cf_text` 独立产物 | **严禁改动** |
 | `runs_v3` | `1-H01m2Ss3RxSvA7eaN8RIVcjO0KxbBmE` | v3 Stage A–E 全部结果、报告与诊断图 | **严禁改动** |
+| `runs_v4` | `1b5jKiuTd6ls8vWQiS0cgdYQ3Y-1wNXDN` | v4 Phase 0–2、`phase2_s2026` 与 `final_test` 全部检查点与报告 | **严禁改动** |
 
 ---
 
@@ -48,7 +49,11 @@
 | Cell 2 | `git clone / pull` 仓库，锁定 Colab 预装 CUDA `torch` 版本安装轻量依赖，定义 `run()`（带 Drive 实时日志） |
 | Cell 3–8 | v1 全流程（Stage 1 准备、Stage 2–3、TIGER/GLASS 训练、Baselines、诊断汇总），均已跑完归档 |
 | Cell 9 | v2 Phase 1（离线瓶颈诊断 `08_diagnose_v1_bottlenecks.py` + `centered_fixed` Tier + 7 组因果消融），已跑完归档 |
-| **Cell 10** | **v3 Stages A–E（已跑完归档）**：Stage A 展开重排 → Stage B 零穿越 CF+文本融合 RQ-VAE → Stage C `B1/B2` TIGER 配对消融 → Stage D 胜出 Tokenizer 跑 GLASS → Stage E `seed=2026` 复核 + 统一 `test` 集 7 模型终测 + 配对 Bootstrap 95% CI + 三张诊断图 |
+| Cell 10 | v3 Stages A–E（已跑完归档）：Stage A 展开重排 → Stage B 零穿越 CF+文本融合 RQ-VAE → Stage C `B1/B2` TIGER → Stage D/E `B2 + GLASS` 与终测 |
+| Cell 11 | v4 Phase 0（已跑完归档）：零重训搜索宽度扫描、Exact BnB 精确全库排名与 Trie/SHS/SID-Tier 反事实探针（仅 `val`） |
+| Cell 12 | v4 Phase 1（已跑完归档）：纯文本码本商品级 SHS 与整桶 Dropout 消融（仅 `val`） |
+| Cell 13 | v4 Phase 2（已跑完归档）：对齐初始化 + 60 轮双宽度验证 6 组消融（`P2-0 ~ P2-5`，含 Exact BnB 校验，仅 `val`） |
+| **Cell 14** | **v4 收尾（已跑完归档）**：`seed=2026` 复核 `P2-3 / P2-4`（仅 `val`）+ 锁定 10 模型统一 `test` 终测（`(20,20,20)` & `(64,48,40)` + 17 组配对 Bootstrap 95% CI） |
 
 ---
 
@@ -90,16 +95,13 @@
 
 ---
 
-## 6. 下一步可选行动清单（v3 已完结）
+## 6. 当前状态（KuaiRec 已正式收尾）
 
-1. **立即提交与推送**：将本次更新的 `docs/06_experiment_log_and_iterations.md`、`docs/07_session_handoff.md`、`README.md` 及 `reports/v3/` 提交并推送到 GitHub。
-2. **简历与面试转化（高 ROI）**：基于 v1 → v2 → v3 完整因果证据链（含负向/中性结果归因与 Bootstrap 显著性），产出推荐算法实习简历 Bullet Points + 高频深挖面试 Q&A。
-3. **可选延伸实验（若需进一步压榨指标或做跨数据集泛化）**：
-   - **v3.1 低成本补丁**：在 `B2` 上开启 `SN=1`（解决 11.0% SHS 空桶率）重训 `B2 + GLASS`，并在测试集评估 `beam=40 + joint_posterior`（单次 ~20 分钟 L4 算力）。
-   - **第二数据集扩展**：将已验证管线迁移至 `TAOBAO-MM` 验证跨数据集泛化。
+- KuaiRec 全部实验（v1 → v2 → v3 → v4 Phase 0–2 → `seed=2026` 复核 → 锁定 10 模型统一 `test` 终测）均已完成并归档至 `reports/v3/`、`reports/v4/` 与 `docs/06_experiment_log_and_iterations.md`。
+- 不再对 KuaiRec 追加训练、调参或重复终测。后续如需扩展，仅建议在全新第二数据集（如 `TAOBAO-MM`）上验证泛化。
 
 ---
 
 ## 7. 开新对话时可直接复制的开场白
 
-> 请先阅读 `C:\Users\tuqia\Desktop\glass-repro\docs\07_session_handoff.md` 和 `C:\Users\tuqia\Desktop\glass-repro\docs\06_experiment_log_and_iterations.md` 恢复上下文。我的 Colab Cell 10（v3 Stages A–E）已经跑完了，请你通过 `gdrive` 从 Google Drive 拉取 `runs_v3/` 的结果、报告和诊断图，帮我做完整复盘并更新实验日志。
+> 请先阅读 `C:\Users\tuqia\Desktop\glass-repro\docs\07_session_handoff.md` 和 `C:\Users\tuqia\Desktop\glass-repro\docs\06_experiment_log_and_iterations.md` 恢复上下文。KuaiRec 全部实验（至 v4 Cell 14 锁定 10 模型统一 `test` 终测）已完成归档，我接下来想讨论简历表述、面试深挖或第二数据集扩展。
