@@ -20,6 +20,7 @@
 | [05_eval_baselines_and_resume.md](docs/05_eval_baselines_and_resume.md) | 双口径评测、CRP & Gate 诊断、基线与消融实验矩阵、推荐算法实习面试高频追问清单 |
 | [06_experiment_log_and_iterations.md](docs/06_experiment_log_and_iterations.md) | KuaiRec v1 → v2 因果消融 → v3 CF 融合 → v4 搜索上界、商品级短历史与锁定 10 模型统一终测完整实验日志 |
 | [07_session_handoff.md](docs/07_session_handoff.md) | 项目资产映射、Colab Cell 1–14 流程与最终实验状态交接手册 |
+| [08_resume_and_interview_guide.md](docs/08_resume_and_interview_guide.md) | 简历表述草稿（待定稿）、口头介绍模板、核心背数卡、12 道高频深挖 Q&A 与红线自查表 |
 
 ---
 
